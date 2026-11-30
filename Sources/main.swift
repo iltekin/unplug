@@ -27,11 +27,26 @@ struct Display {
 final class DisplayManager {
     private let defaults = UserDefaults.standard
     private let namesKey = "displayNames"          // [String(id): name]
+    private let disabledKey = "disabledDisplayUUIDs"  // [UUID] — kullanıcının kapattığı ekranlar
 
     /// Kapalı ekranın adı sistemden okunamadığı için açıkken görülen adlar saklanır.
     private var knownNames: [String: String] {
         get { defaults.dictionary(forKey: namesKey) as? [String: String] ?? [:] }
         set { defaults.set(newValue, forKey: namesKey) }
+    }
+
+    /// Kullanıcının (veya uygulamanın) bilerek kapattığı ekranların UUID'leri. Uyaklama
+    /// ekranla yapılır; CGDirectDisplayID uykudan/uyanmadan ve yeniden takmadan sonra
+    /// değişebildiği için güvenilmez. Yalnızca uyanmada kapalı durumu yeniden uygulamak
+    /// için kullanılır; menüde gösterilen açık/kapalı durum her zaman sistemden okunur.
+    private var disabledUUIDs: Set<String> {
+        get { Set(defaults.stringArray(forKey: disabledKey) ?? []) }
+        set { defaults.set(Array(newValue), forKey: disabledKey) }
+    }
+
+    private func uuidString(_ id: CGDirectDisplayID) -> String? {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(kCFAllocatorDefault, uuid).map { $0 as String }
     }
 
     func displays() -> [Display] {
@@ -150,8 +165,11 @@ final class DisplayManager {
 
     /// Örneğin dahili ekran kapalıyken harici ekranın fişi çekilirse hiç ekran kalmaz;
     /// bu durumda önce dahili ekranı, o da olmazsa listedeki diğer ekranları geri açar.
+    /// Kilitleme ve ekran uyku sırasında da aktif liste geçici olarak boşalır; orada
+    /// yardım çağrısı yapmak kullanıcının kapattığı ekranları geri yakardı (issue #3'ün
+    /// gerçek sorumlusu burasıydı). Kablosu takılı ekran varsa ortada acil durum yoktur.
     func restoreIfNoActiveDisplay() {
-        guard activeDisplayCount() == 0 else {
+        guard activeDisplayCount() == 0, attachedHardware().isEmpty else {
             rememberBuiltinDisplay()
             return
         }
@@ -196,6 +214,9 @@ final class DisplayManager {
 
     @discardableResult
     func setEnabled(_ id: CGDirectDisplayID, _ enabled: Bool) -> Bool {
+        // Kimliği ekrana dokunmadan önce oku: yeni kapatılmış bir ekranın UUID'si o anda
+        // bulunamazsa niyet sessizce kaybolur ve uyanmada ekran geri gelir.
+        let uuid = uuidString(id)
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
         guard CGSConfigureDisplayEnabled(config, id, enabled) == .success else {
@@ -203,7 +224,53 @@ final class DisplayManager {
             return false
         }
         // forSession: oturum kapanınca/yeniden başlatınca ekranlar kendiliğinden geri gelir.
-        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+        guard CGCompleteDisplayConfiguration(config, .forSession) == .success else { return false }
+        // Niyeti yalnızca uygulamanın verdiği son emir günceller; sistemin kendi yaptığı
+        // değişiklikler (uyuyan ekranı uyanmada kendiliğinden yakması gibi) niyeti bozmaz.
+        if let uuid {
+            if enabled { disabledUUIDs.remove(uuid) } else { disabledUUIDs.insert(uuid) }
+        }
+        log.notice("Display \(id) turned \(enabled ? "on" : "off", privacy: .public); intent uuid: \(uuid ?? "unknown", privacy: .public)")
+        return true
+    }
+
+    /// Uygulama açılırken niyeti sistem durumundan yeniden kurar: kapatılıp öyle bırakılmış
+    /// ekranlar kapalı kalmaya devam eder, açık olanlar açık. Oturum yeniden açıldığında
+    /// ekranlar hepsi açık geldiği için (forSession) niyet de kendiliğinden sıfırlanır.
+    func syncIntentWithSystem() {
+        var uuids = disabledUUIDs
+        for display in displays() where !display.builtin {
+            guard let uuid = uuidString(display.id) else { continue }
+            if display.active { uuids.remove(uuid) } else { uuids.insert(uuid) }
+        }
+        disabledUUIDs = uuids
+        log.notice("Rebuilt intended state at launch: \(uuids.count, privacy: .public) display(s) remembered as switched off")
+    }
+
+    /// Uyanma ve kilit açmada WindowServer bağlı tüm ekranları yeniden yakar; kullanıcının
+    /// kapattıklarını yeniden kapatır. Son açık ekran asla kapatılmaz — kullanıcı ekransız kalmasın.
+    func enforceDisabledDisplays() {
+        let uuids = disabledUUIDs
+        guard !uuids.isEmpty else { return }
+
+        var targets: [CGDirectDisplayID] = []
+        for id in onlineDisplayIDs() where CGDisplayIsActive(id) != 0 && CGDisplayIsBuiltin(id) == 0 {
+            if let uuid = uuidString(id), uuids.contains(uuid) { targets.append(id) }
+        }
+        guard !targets.isEmpty else {
+            log.notice("Re-apply check: none of the \(uuids.count, privacy: .public) remembered displays were re-enabled by the system")
+            return
+        }
+
+        var remaining = activeDisplayCount()
+        for id in targets {
+            guard remaining > 1 else {
+                log.notice("System re-enabled display \(id), but it is the last active one; leaving it on")
+                break
+            }
+            log.notice("System re-enabled display \(id) after wake/unlock, turning it off again")
+            if setEnabled(id, false) { remaining -= 1 }
+        }
     }
 }
 
@@ -303,17 +370,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        // Fiş çekme/takma gibi her ekran değişikliğinde ekransız kalıp kalmadığımızı kontrol et.
+        // Fiş çekme/takma gibi her ekran değişikliğinde ekransız kalıp kalmadığımızı kontrol et;
+        // ekran yeniden yakıldığında da kullanıcının kapattığı ekranları yeniden kapat.
         CGDisplayRegisterReconfigurationCallback({ _, flags, userInfo in
             guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
-            Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue().scheduleSafetyCheck()
+            let delegate = Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue()
+            delegate.scheduleSafetyCheck()
+            delegate.scheduleIntentReapply()
         }, Unmanaged.passUnretained(self).toOpaque())
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(scheduleSafetyCheck),
             name: NSWorkspace.didWakeNotification, object: nil)
-        // Değişiklik bildirimi kaçarsa kullanıcı ekransız kalmasın diye ayrıca düzenli kontrol.
+        // Uyanmada ve kilit açmada WindowServer tüm ekranları yeniden yakar (issue #3).
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(scheduleIntentReapply), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(screenUnlocked),
+            name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
+        // Değişiklik bildirimi kaçarsa kullanıcı ekransız kalmasın diye ayrıca düzenli kontrol;
+        // uyanma/kilit açma sonrası kısa bir süre bu kontrol kapalı durumu da yeniden uygular,
+        // böylece sistem ekranları geç yaktıysa bile yakalanır.
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            self?.manager.restoreIfNoActiveDisplay()
+            guard let self else { return }
+            self.manager.restoreIfNoActiveDisplay()
+            if Date() < self.enforceUntil { self.manager.enforceDisabledDisplays() }
         }
         // Penceresiz arka plan uygulaması App Nap'e girip bu kontrolü geciktirmesin.
         appNapBlocker = ProcessInfo.processInfo.beginActivity(
@@ -321,6 +403,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             reason: "Turns a display back on if none is left")
         manager.restoreIfNoActiveDisplay()
         manager.turnOnBuiltinDisplayIfLidOpen()
+        // Kapatılıp öyle bırakılmış ekranlar uygulama yeniden açıldığında da kapalı kalsın.
+        manager.syncIntentWithSystem()
+        scheduleIntentReapply()
 
         // Bilgisayar her açıldığında Unplug da açılsın.
         if SMAppService.mainApp.status != .enabled {
@@ -344,6 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var safetyCheck: DispatchWorkItem?
+    private var intentReapply: DispatchWorkItem?
 
     /// Değişiklikler art arda geldiği için sistem durulunca tek sefer kontrol eder.
     @objc func scheduleSafetyCheck() {
@@ -351,6 +437,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let work = DispatchWorkItem { [weak self] in self?.manager.restoreIfNoActiveDisplay() }
         safetyCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    /// Uyanma/kilit açmada WindowServer monitörle el sıkışmayı bir süre daha sürdürdüğü için
+    /// sistem durulana kadar bekler, sonra kapalı durumunu tek seferde yeniden uygular.
+    /// Sonrasında bir süre daha 3 saniyelik düzenli kontrol de yeniden uygulamayı tekrarlar;
+    /// ekranlar listedan geç yanıyorsa kaçmasın.
+    private var enforceUntil = Date.distantPast
+
+    @objc func scheduleIntentReapply() {
+        enforceUntil = Date().addingTimeInterval(15)
+        intentReapply?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.manager.enforceDisabledDisplays() }
+        intentReapply = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    @objc private func screenUnlocked() {
+        scheduleIntentReapply()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
