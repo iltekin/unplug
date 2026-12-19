@@ -189,14 +189,13 @@
 
     .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
     .feature {
-      background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 22px;
+      background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 20px;
     }
-    .feature .ico {
-      width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center;
-      background: var(--accent-soft); color: var(--accent); margin-bottom: 14px;
+    .feature h3 {
+      display: flex; align-items: center; gap: 8px; margin: 0 0 6px;
+      font-size: 18px; line-height: 1.35; letter-spacing: -0.015em;
     }
-    .feature .ico svg { width: 20px; height: 20px; }
-    .feature h3 { margin: 0 0 6px; font-size: 17px; }
+    .feature h3 svg { flex: none; width: 20px; height: 20px; color: var(--accent); }
     .feature p { margin: 0; color: var(--muted); font-size: 15px; }
 
     .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; counter-reset: step; }
@@ -320,33 +319,45 @@
         <p class="section-lede">Unplug doesn't dim the screen or cover it with a black window. It disconnects the display, so macOS treats it exactly as if you had pulled the cable.</p>
         <div class="features">
           <div class="feature">
-            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0V7zM12 16v5"/></svg></div>
-            <h3>A real disconnect</h3>
+            <h3>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0V7zM12 16v5"/></svg>
+              A real disconnect
+            </h3>
             <p>The monitor gets no signal and goes to sleep. Your windows move to the screens that are still on.</p>
           </div>
           <div class="feature">
-            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg></div>
-            <h3>Never left in the dark</h3>
+            <h3>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg>
+              Never left in the dark
+            </h3>
             <p>Your built-in screen always stays on and the last active display can't be switched off.</p>
           </div>
           <div class="feature">
-            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></div>
-            <h3>Restart brings it back</h3>
+            <h3>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+              Restart brings it back
+            </h3>
             <p>Changes last for the current session. Log out or restart and every display is back on.</p>
           </div>
           <div class="feature">
-            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M3 8h18"/></svg></div>
-            <h3>Lives in the menu bar</h3>
+            <h3>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M3 8h18"/></svg>
+              Lives in the menu bar
+            </h3>
             <p>No Dock icon, no windows. Choose Launch at Login if you want Unplug to start automatically.</p>
           </div>
           <div class="feature">
-            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg></div>
-            <h3>Universal &amp; lightweight</h3>
+            <h3>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
+              Universal &amp; lightweight
+            </h3>
             <p>A single small native binary for Apple Silicon and Intel Macs. No background services.</p>
           </div>
           <div class="feature">
-            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg></div>
-            <h3>Free &amp; open source</h3>
+            <h3>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg>
+              Free &amp; open source
+            </h3>
             <p>MIT licensed, signed and notarized by Apple. Read every line on GitHub.</p>
           </div>
         </div>
