@@ -7,6 +7,7 @@ enum DisplayTests {
     static func main() async {
         testChanges()
         testOperationFailures()
+        testStaleSelection()
         testAmbiguousConnections()
         await testCallbackBurst()
         await testDisplayTransitions()
@@ -66,6 +67,8 @@ private func testChanges() {
 
     let sleeping = display(1, active: false, online: true, asleep: true)
     let secondary = display(1, active: false, online: true, mirrorSource: b.id)
+    expectRefusal(.asleep, snapshot([sleeping, b]))
+    expectRefusal(.mirrored, snapshot([secondary, b]))
     expectRefusal(.lastDisplay, snapshot([secondary, b]), target: b)
     expectRefusal(.changed, snapshot([secondary, b]), target: off, enabled: true)
     expectRefusal(.changed, snapshot([sleeping, b]), target: off, enabled: true)
@@ -74,7 +77,7 @@ private func testChanges() {
     expectRefusal(.discovery(.onlineCount, code: 1001), nil, target: off, enabled: true)
     expectRefusal(.unavailable, snapshot([off, b], attached: [b]), target: off, enabled: true)
 
-    for state in [snapshot([a, builtin], lidClosed: false), snapshot([a, b]), snapshot([a, identical])] {
+    for state in [snapshot([a, builtin], lidClosed: false), snapshot([a, identical]), snapshot([a, b])] {
         fake.state = state
         try! manager.setEnabled(a, false)
         precondition(fake.requests == [Request(id: a.id, enabled: false)])
@@ -82,12 +85,17 @@ private func testChanges() {
     }
 
     // A successful request alone cannot change what the next snapshot reports.
-    precondition(try! manager.snapshot().displays.first?.isOn == true)
+    let beforeDisconnect = try! manager.snapshot()
+    precondition(beforeDisconnect.displays.first?.isOn == true && !beforeDisconnect.confirmsToggle(of: a))
     fake.state = snapshot([off, b])
-    precondition(try! manager.snapshot().displays.first?.isOn == false)
+    let disconnected = try! manager.snapshot()
+    precondition(disconnected.displays.first?.isOn == false && disconnected.confirmsToggle(of: a))
     try! manager.setEnabled(off, true)
     precondition(fake.requests == [Request(id: off.id, enabled: true)])
-    precondition(try! manager.snapshot().displays.first?.isOn == false)
+    let beforeReconnect = try! manager.snapshot()
+    precondition(beforeReconnect.displays.first?.isOn == false && !beforeReconnect.confirmsToggle(of: off))
+    fake.state = snapshot([a, b])
+    precondition(try! manager.snapshot().confirmsToggle(of: off))
     print("Configuration requests and observed display state passed")
 }
 
@@ -147,6 +155,41 @@ private func testCallbackBurst() async {
     precondition(pending.isEmpty && checks.fallback == nil)
     fake.expectRecovery([], waits: 0)
     print("Background callbacks coalesced into one settled check")
+}
+
+@MainActor
+private func testStaleSelection() {
+    let left = display(1, model: 42, serial: 101, name: "Twin")
+    let right = display(2, model: 42, serial: 202, name: "Twin")
+    for (kept, removed) in [(left, right), (right, left)] {
+        let fake = FakeDisplays()
+        fake.state = snapshot([left, right], attached: [right, left])
+        let initial = try! fake.manager.snapshot()
+        let selection = initial.menuDisplays.first { $0.id == kept.id }!
+        precondition(initial.changeRefusal(for: selection) == nil)
+
+        // The other cable is pulled after the menu opens. Both IDs still report active.
+        let replugged = display(3, model: 42, serial: removed.serial, name: "Twin")
+        for state in [snapshot([left, right], attached: [kept]),
+                      snapshot([left, right, replugged], attached: [kept, replugged])] {
+            fake.state = state
+            precondition(state.menuDisplays.map(\.id) == [kept.id])
+            do {
+                try fake.manager.setEnabled(selection, false)
+                fatalError("A stale selection disconnected the last verified display")
+            } catch {
+                precondition(error == .lastDisplay)
+            }
+            precondition(fake.requests.isEmpty)
+        }
+
+        let settled = snapshot([kept, replugged])
+        fake.state = settled
+        precondition(settled.menuDisplays.map(\.name) == ["1 · Twin", "2 · Twin"])
+        try! fake.manager.setEnabled(kept, false)
+        precondition(fake.requests == [Request(id: kept.id, enabled: false)])
+    }
+    print("Stale selections and identical monitor reconnections passed")
 }
 
 private func testAmbiguousConnections() {

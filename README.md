@@ -95,15 +95,35 @@ open build/Unplug.app
 
 The build checks both architectures for direct imports of the private functions.
 
-Run `./test.sh --core` to test display safety, recovery and callback handling with simulated snapshots. These tests run without AppKit, hardware queries or user preferences.
-
-Run `./test.sh` for the full suite. It also checks both architectures in Swift 6 mode with warnings treated as errors and tests the English and Turkish menus, including missing private functions, failed display changes and retries. The tests leave your monitors and login preferences unchanged.
-
 The app icon is generated from code. To regenerate it after a change:
 
 ```bash
 swift scripts/make-icon.swift Resources/AppIcon.icns
 ```
+
+## Automated checks
+
+Run the display safety tests on macOS with Swift 6, even without a signed-in graphical session.
+
+```bash
+./test.sh --core
+```
+
+The tests feed simulated snapshots to the display manager and record its configuration requests. They never start the app, query or change real displays, or register login items. They cover the last-screen guard, stale selections, identical monitors, closed-lid recovery with logging enabled and disabled, sleep and wake, mirroring, failed queries and successful switching.
+
+On pull requests and pushes to `main`, [GitHub Actions](.github/workflows/ci.yml) runs the same command and builds with `SIGN_IDENTITY=- ./build.sh`. It verifies the arm64 and x86_64 slices and the ad hoc signature, then lints the bundled `Info.plist` and both English and Turkish translations. No release credentials are needed.
+
+In a graphical session, run `./test.sh` for the full suite. It also checks both architectures in Swift 6 mode with warnings treated as errors and tests the English and Turkish menus, including missing private functions, failed display changes and retries. The tests leave your monitors and login preferences unchanged.
+
+## Physical monitor checks
+
+These checks use the running app and real displays. Keep the laptop lid open or another usable screen available while testing cable changes.
+
+- Switch an external monitor off and on. Check that the signal, window placement and menu checkmark follow the change. The built-in display should never appear as a switch.
+- Unplug and replug each external monitor in turn. Check that the menu drops stale entries and restores the correct controls. With two identical monitors, verify which screen each numbered item controls.
+- With the Mac running in closed-lid mode and one external screen active, check that its menu item is disabled. Reopen the lid and confirm switching is available once the built-in panel is usable.
+- Put the displays to sleep and wake them. Check that the menu refreshes and a previously disabled monitor stays off while another screen is usable.
+- Mirror two screens. Check that the mirror stays marked on and cannot be switched off independently. Stop mirroring and verify the controls refresh.
 
 ## Releasing
 

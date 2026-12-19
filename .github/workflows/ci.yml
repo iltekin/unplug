@@ -1,0 +1,37 @@
+name: Display safety and universal build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test display safety with simulated hardware
+        run: ./test.sh --core
+
+      - name: Build with ad hoc signing
+        env:
+          SIGN_IDENTITY: "-"
+        run: ./build.sh
+
+      - name: Verify the universal app and bundled resources
+        run: |
+          app=build/Unplug.app
+          for arch in arm64 x86_64; do
+            lipo "$app/Contents/MacOS/Unplug" -verify_arch "$arch"
+          done
+          codesign --verify --strict --all-architectures --verbose=2 "$app"
+          plutil -lint "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Resources/en.lproj/Localizable.strings"
+          plutil -lint "$app/Contents/Resources/tr.lproj/Localizable.strings"
