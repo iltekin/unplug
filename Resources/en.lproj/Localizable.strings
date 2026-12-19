@@ -7,5 +7,7 @@
 "No external displays" = "No external displays";
 "Can't verify displays. Reopen the menu." = "Can't verify displays. Reopen the menu.";
 "Displays changed. Reopen the menu." = "Displays changed. Reopen the menu.";
+"Wake the displays to make changes." = "Wake the displays to make changes.";
+"This display mirrors another display." = "This display mirrors another display.";
 "The built-in display can't be turned off" = "The built-in display can't be turned off";
 "Couldn't switch the display. Try again." = "Couldn't switch the display. Try again.";

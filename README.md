@@ -58,6 +58,8 @@ Requires macOS 13 Ventura or later.
 
 Click the two-displays icon in the menu bar and flip the switch next to a display. That's it.
 
+Sleeping displays and displays that mirror another screen stay marked as on. Their switches are locked during sleep or mirroring. Unplug refreshes the menu when the screens wake.
+
 To stop Unplug from launching at login, remove it in **System Settings → General → Login Items**.
 
 ## How it works

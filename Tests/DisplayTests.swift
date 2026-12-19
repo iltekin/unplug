@@ -8,6 +8,7 @@ private struct Request: Equatable {
 
 private final class FakeDisplays {
     var state: DisplaySnapshot?
+    var reads = 0
     var requests: [Request] = []
     var failures: Set<UInt32> = []
     var waits = 0
@@ -15,12 +16,15 @@ private final class FakeDisplays {
     var log = Logger(subsystem: "com.iltekin.Unplug.tests", category: "safety")
 
     lazy var manager = DisplayManager(
-        readSnapshot: { [unowned self] in self.state },
+        readSnapshot: { [unowned self] in
+            self.reads += 1
+            return self.state
+        },
         configure: { [unowned self] id, enabled in
             self.requests.append(Request(id: id, enabled: enabled))
             return !self.failures.contains(id)
         },
-        waitForActivation: { [unowned self] in
+        waitForRefresh: { [unowned self] in
             self.waits += 1
             await self.onWait?()
         },
@@ -35,8 +39,10 @@ private final class FakeDisplays {
 }
 
 private func display(_ id: UInt32, builtin: Bool = false, active: Bool = true,
+                     online: Bool? = nil, asleep: Bool = false, mirrorSource: UInt32? = nil,
                      vendor: UInt32 = 1, serial: UInt32 = 1) -> Display {
-    Display(id: id, name: "Display \(id)", active: active, builtin: builtin,
+    Display(id: id, name: "Display \(id)", online: online ?? active, active: active,
+            asleep: asleep, mirrorSource: mirrorSource, builtin: builtin,
             vendor: vendor, model: id, serial: serial)
 }
 
@@ -59,10 +65,10 @@ func runDisplayTests() async {
     let manager = fake.manager
 
     func expectRefusal(_ reason: DisplayChangeError, _ state: DisplaySnapshot?,
-                       target: Display = a, line: UInt = #line) {
+                       target: Display = a, enabled: Bool = false, line: UInt = #line) {
         fake.state = state
         do {
-            try manager.setEnabled(target, false)
+            try manager.setEnabled(target, enabled)
             fatalError("Expected refusal at line \(line)")
         } catch {
             precondition(error as? DisplayChangeError == reason, "Unexpected error at line \(line): \(error)")
@@ -91,7 +97,8 @@ func runDisplayTests() async {
                       AttachedHardware(vendor: b.vendor, product: nil)]
     expectRefusal(.lastDisplay, DisplaySnapshot(displays: [a, b], activeIDs: [a.id, b.id],
                                                hardware: incomplete, lidClosed: true))
-    let identical = Display(id: b.id, name: a.name, active: true, builtin: false,
+    let identical = Display(id: b.id, name: a.name, online: true, active: true,
+                            asleep: false, mirrorSource: nil, builtin: false,
                             vendor: a.vendor, model: a.model, serial: 2)
     expectRefusal(.lastDisplay, snapshot([a, identical], attached: [a]))
     print("Direct manager refusals passed")
@@ -127,6 +134,27 @@ func runDisplayTests() async {
     staleClick(snapshot([a, builtin]), expected: .lastDisplay, initial: snapshot([a, builtin], lidClosed: false))
     print("Stale menu refusals passed")
 
+    let sleeping = display(1, active: false, online: true, asleep: true)
+    let secondary = display(1, active: false, online: true, mirrorSource: b.id)
+    staleClick(snapshot([sleeping, b]), expected: .asleep)
+    precondition(rows()[0].toggle.state == .on && !rows()[0].toggle.isEnabled)
+    precondition(rows()[0].toolTip == DisplayChangeError.asleep.localizedDescription)
+    staleClick(snapshot([secondary, b]), expected: .mirrored)
+    precondition(rows().count == 2 && rows().allSatisfy { $0.toggle.state == .on && !$0.toggle.isEnabled })
+    precondition(rows()[0].toolTip == DisplayChangeError.mirrored.localizedDescription)
+    precondition(rows()[1].toolTip == DisplayChangeError.lastDisplay.localizedDescription)
+    expectRefusal(.lastDisplay, snapshot([secondary, b]), target: b)
+    expectRefusal(.changed, snapshot([secondary, b]), target: off, enabled: true)
+    expectRefusal(.changed, snapshot([sleeping, b]), target: off, enabled: true)
+    expectRefusal(.asleep, snapshot([off, display(2, active: false, online: true, asleep: true)]),
+                  target: off, enabled: true)
+    expectRefusal(.unavailable, nil, target: off, enabled: true)
+    expectRefusal(.unavailable, snapshot([off, b], attached: [b]), target: off, enabled: true)
+    fake.state = snapshot([a, b])
+    delegate.menuNeedsUpdate(menu)
+    precondition(rows().allSatisfy { $0.toggle.state == .on && $0.toggle.isEnabled })
+    print("Sleep, wake and mirror menu states passed")
+
     for state in [snapshot([a, builtin], lidClosed: false), snapshot([a, b]), snapshot([a, identical])] {
         fake.state = state
         try! manager.setEnabled(a, false)
@@ -143,10 +171,113 @@ func runDisplayTests() async {
     precondition(fake.requests == [Request(id: a.id, enabled: true)])
     print("Allowed disconnects and re-enabling passed")
 
+    testMenuRefresh()
+    await testDisplayTransitions()
+    await testEnumerationErrors()
     for logging in [true, false] {
         await testRecovery(logging: logging)
         print("Display recovery passed with logging \(logging ? "enabled" : "disabled")")
     }
+}
+
+@MainActor
+private func testMenuRefresh() {
+    let fake = FakeDisplays()
+    var pending: [DispatchWorkItem] = []
+    let delegate = AppDelegate(manager: fake.manager, scheduleRefresh: { pending.append($0) })
+    let center = NotificationCenter()
+    delegate.observeWake(in: center)
+    let menu = NSMenu()
+    delegate.menuNeedsUpdate(menu)
+    delegate.menuWillOpen(menu)
+    precondition(menu.items.first?.title == DisplayChangeError.unavailable.localizedDescription)
+    precondition(pending.count == 1)
+    pending.removeFirst().perform()
+    precondition(pending.isEmpty && fake.reads == 2)
+
+    delegate.menuNeedsUpdate(menu)
+    fake.state = snapshot([display(1, active: false, online: true, asleep: true)])
+    pending.removeFirst().perform()
+    let sleeping = menu.items.compactMap { $0.view as? DisplayRowView }
+    precondition(sleeping.count == 1 && sleeping[0].toggle.state == .on && !sleeping[0].toggle.isEnabled)
+
+    fake.state = snapshot([display(1), display(2)])
+    center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+    precondition(pending.count == 1)
+    pending.removeFirst().perform()
+    let awake = menu.items.compactMap { $0.view as? DisplayRowView }
+    precondition(awake.count == 2 && awake.allSatisfy { $0.toggle.isEnabled })
+    delegate.menuDidClose(menu)
+    fake.expectRecovery([], waits: 0)
+    print("Open menu retry and screen wake refresh passed")
+}
+
+@MainActor
+private func testDisplayTransitions() async {
+    let sleeping = display(1, active: false, online: true, asleep: true)
+    let mirror = display(1, active: false, online: true, mirrorSource: 2)
+    let inactive = display(1, active: false, online: true)
+    let spare = display(3, active: false)
+    let panel = display(4, builtin: true, active: false)
+    let fake = FakeDisplays()
+
+    // Neither the inactive display nor a disconnected spare should be enabled.
+    for screen in [sleeping, mirror, inactive] {
+        let state = snapshot([screen, spare, panel], lidClosed: false)
+        precondition(!state.hasUsableDisplay && !state.canRestore(screen))
+        fake.state = state
+        await fake.manager.restoreIfNoActiveDisplay(atLaunch: true)
+        await fake.manager.restoreIfNoActiveDisplay()
+    }
+    // Sleep must also suppress the launch-only restore of an old disabled panel.
+    fake.state = snapshot([sleeping, display(2), panel], lidClosed: false)
+    await fake.manager.restoreIfNoActiveDisplay(atLaunch: true)
+    fake.state = snapshot([display(1), spare])
+    await fake.manager.restoreIfNoActiveDisplay()
+    fake.expectRecovery([], waits: 0)
+
+    // The last output really disappears. Sleep begins during activation, before fallback.
+    fake.state = snapshot([spare, panel], lidClosed: false)
+    fake.onWait = { [unowned fake] in fake.state = snapshot([sleeping, spare]) }
+    await fake.manager.restoreIfNoActiveDisplay()
+    fake.expectRecovery([panel.id], waits: 1)
+    // A closed laptop panel sleeping under the lid cannot rescue the last external output.
+    let closedPanel = display(4, builtin: true, active: false, online: true, asleep: true)
+    fake.state = snapshot([closedPanel, spare], lidClosed: true)
+    fake.onWait = { [unowned fake] in fake.state = snapshot([display(3)]) }
+    await fake.manager.restoreIfNoActiveDisplay()
+    fake.expectRecovery([panel.id, spare.id], waits: 2)
+    print("Sleep, wake and last-output recovery passed")
+}
+
+@MainActor
+private func testEnumerationErrors() async {
+    // A failed count or fill must not be interpreted as a successful empty active list.
+    precondition(DisplayManager.displayIDs { _, _, _ in .failure } == nil)
+    precondition(DisplayManager.displayIDs { _, ids, count in
+        count?.pointee = 0
+        return ids == nil ? .success : .failure
+    } == nil)
+    precondition(DisplayManager.displayIDs { _, _, count in
+        count?.pointee = 0
+        return .success
+    } == [])
+
+    let fake = FakeDisplays()
+    await fake.manager.restoreIfNoActiveDisplay(atLaunch: true)
+    precondition(fake.reads == 2)
+    fake.expectRecovery([], waits: 1)
+    fake.onWait = { [unowned fake] in fake.state = snapshot([display(1)]) }
+    await fake.manager.restoreIfNoActiveDisplay()
+    precondition(fake.reads == 4)
+    fake.expectRecovery([], waits: 2)
+
+    let failedVerification = FakeDisplays()
+    failedVerification.state = snapshot([display(1, active: false), display(2, active: false)])
+    failedVerification.onWait = { [unowned failedVerification] in failedVerification.state = nil }
+    await failedVerification.manager.restoreIfNoActiveDisplay()
+    failedVerification.expectRecovery([1], waits: 2)
+    print("Enumeration failures and bounded refresh passed")
 }
 
 @MainActor
@@ -248,7 +379,7 @@ private func testRecovery(logging: Bool) async {
     await unavailable.manager.restoreIfNoActiveDisplay()
     unavailable.state = snapshot([panel, unplugged, placeholder], attached: [placeholder])
     await unavailable.manager.restoreIfNoActiveDisplay()
-    unavailable.expectRecovery([], waits: 0)
+    unavailable.expectRecovery([], waits: 1)
 
     let stuck = backend(snapshot([panel, external, unplugged, placeholder], lidClosed: false,
                                  attached: [external, placeholder]))

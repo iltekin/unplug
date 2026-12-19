@@ -19,11 +19,17 @@ func CGSGetDisplayList(_ maxCount: UInt32, _ displays: UnsafeMutablePointer<CGDi
 struct Display {
     let id: CGDirectDisplayID
     let name: String
+    let online: Bool
     let active: Bool
+    let asleep: Bool
+    let mirrorSource: CGDirectDisplayID?
     let builtin: Bool
     let vendor: UInt32
     let model: UInt32
     let serial: UInt32
+
+    // Uyuyan ekran ve donanım aynasının ikincil ekranı çizime kapalıyken de açıktır.
+    var isOn: Bool { online || active || asleep || mirrorSource != nil }
 
     func isSameDevice(as other: Display) -> Bool {
         id == other.id && builtin == other.builtin && vendor == other.vendor
@@ -47,7 +53,7 @@ struct AttachedHardware {
 }
 
 enum DisplayChangeError: LocalizedError {
-    case unavailable, changed, builtin, lastDisplay, configuration
+    case unavailable, changed, asleep, mirrored, builtin, lastDisplay, configuration
 
     var errorDescription: String? {
         switch self {
@@ -55,6 +61,10 @@ enum DisplayChangeError: LocalizedError {
             return NSLocalizedString("Can't verify displays. Reopen the menu.", comment: "Display enumeration failed")
         case .changed:
             return NSLocalizedString("Displays changed. Reopen the menu.", comment: "Stale display switch")
+        case .asleep:
+            return NSLocalizedString("Wake the displays to make changes.", comment: "Display sleep")
+        case .mirrored:
+            return NSLocalizedString("This display mirrors another display.", comment: "Mirror switch tooltip")
         case .builtin:
             return NSLocalizedString("The built-in display can't be turned off", comment: "Built-in protection")
         case .lastDisplay:
@@ -71,27 +81,47 @@ struct DisplaySnapshot {
     let hardware: [AttachedHardware]
     let lidClosed: Bool?
 
-    private func isConnected(_ display: Display) -> Bool {
+    private func isAttached(_ display: Display) -> Bool {
         guard display.id != 0, display.vendor != 0 else { return false }
         if display.builtin { return lidClosed == false }
         return hardware.contains { $0.confirms(display) }
     }
 
+    private func isIndependentOutput(_ display: Display) -> Bool {
+        display.online && display.active && activeIDs.contains(display.id)
+            && !display.asleep && display.mirrorSource == nil
+    }
+
     var hasUsableDisplay: Bool {
-        displays.contains { $0.active && activeIDs.contains($0.id) && isConnected($0) }
+        displays.contains { isIndependentOutput($0) && isAttached($0) }
+    }
+
+    private var isSleeping: Bool {
+        displays.contains { $0.asleep && !($0.builtin && lidClosed == true) }
+    }
+
+    // Çizilebilir ekran yokken bile uyku veya aynalama sırasında yedek ekranı açma.
+    var shouldDeferRecovery: Bool {
+        displays.contains { display in
+            if display.builtin && lidClosed == true { return false }
+            return display.asleep || display.mirrorSource != nil || (display.online && !display.active)
+        }
     }
 
     func canRestore(_ display: Display) -> Bool {
-        !display.active && !activeIDs.contains(display.id) && isConnected(display)
+        !display.isOn && !activeIDs.contains(display.id) && isAttached(display)
     }
 
-    func disableRefusal(for target: Display) -> DisplayChangeError? {
+    func changeRefusal(for target: Display) -> DisplayChangeError? {
+        if isSleeping { return .asleep }
+        if target.mirrorSource != nil { return .mirrored }
+        if !target.isOn { return canRestore(target) ? nil : .unavailable }
         guard !target.builtin else { return .builtin }
-        guard target.active, activeIDs.contains(target.id), target.vendor != 0,
+        guard isIndependentOutput(target), target.vendor != 0,
               let connection = hardware.firstIndex(where: { $0.confirms(target) }) else { return .changed }
 
         let hasAlternative = displays.contains { other in
-            guard other.id != target.id, other.active, activeIDs.contains(other.id),
+            guard other.id != target.id, isIndependentOutput(other),
                   other.vendor != 0 else { return false }
             if other.builtin { return lidClosed == false }
             // Aynı model iki monitör için tek bir kablo bağlantısını iki kez sayma.
@@ -104,16 +134,16 @@ struct DisplaySnapshot {
 final class DisplayManager {
     private let readSnapshot: () -> DisplaySnapshot?
     private let configure: (CGDirectDisplayID, Bool) -> Bool
-    private let waitForActivation: @MainActor () async -> Void
+    private let waitForRefresh: @MainActor () async -> Void
     private let log: Logger
 
     init(readSnapshot: @escaping () -> DisplaySnapshot? = DisplayManager.systemSnapshot,
          configure: @escaping (CGDirectDisplayID, Bool) -> Bool = DisplayManager.configureDisplay,
-         waitForActivation: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .seconds(1)) },
+         waitForRefresh: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .seconds(1)) },
          log: Logger = Logger(subsystem: "com.iltekin.Unplug", category: "safety")) {
         self.readSnapshot = readSnapshot
         self.configure = configure
-        self.waitForActivation = waitForActivation
+        self.waitForRefresh = waitForRefresh
         self.log = log
     }
 
@@ -122,8 +152,8 @@ final class DisplayManager {
     func setEnabled(_ display: Display, _ enabled: Bool) throws {
         guard let state = readSnapshot() else { throw DisplayChangeError.unavailable }
         guard let current = state.displays.first(where: { $0.isSameDevice(as: display) }),
-              current.active == display.active, current.active != enabled else { throw DisplayChangeError.changed }
-        if !enabled, let refusal = state.disableRefusal(for: current) { throw refusal }
+              current.isOn == display.isOn, current.isOn != enabled else { throw DisplayChangeError.changed }
+        if let refusal = state.changeRefusal(for: current) { throw refusal }
         guard configure(current.id, enabled) else { throw DisplayChangeError.configuration }
     }
 
@@ -147,28 +177,35 @@ final class DisplayManager {
 
         guard let online = displayIDs(CGGetOnlineDisplayList), let all = allDisplayIDs(),
               let hardware = attachedHardware(), let active = displayIDs(CGGetActiveDisplayList) else { return nil }
-        let ids = Set(online).union(all)
+        let onlineIDs = Set(online)
+        let activeIDs = Set(active)
+        guard activeIDs.isSubset(of: onlineIDs) else { return nil }
+        let ids = onlineIDs.union(all)
 
         // Kapalı ekran fişi çekilince de sistem listesinde kalır; kabloyla bağlı olmayanları gösterme.
         let displays = ids.compactMap { id -> Display? in
             // Açık/kapalı durumu her zaman sistemden: macOS ekranı kendisi de geri açabilir
             // (örneğin fişi çekilip yeniden takılınca).
+            let online = onlineIDs.contains(id)
             let active = CGDisplayIsActive(id) != 0
+            let asleep = CGDisplayIsAsleep(id) != 0
+            let source = CGDisplayMirrorsDisplay(id)
             let builtin = CGDisplayIsBuiltin(id) != 0
             let vendor = CGDisplayVendorNumber(id)
             let model = CGDisplayModelNumber(id)
             let attached = hardware.first { $0.matches(vendor: vendor, model: model) }
-            guard active || builtin || attached != nil else { return nil }
+            guard online || active || builtin || attached != nil else { return nil }
             let name = names[String(id)] ?? attached?.name ?? String(format: NSLocalizedString("Display %u", comment: "Fallback display name"), id)
-            return Display(id: id, name: name, active: active, builtin: builtin,
+            return Display(id: id, name: name, online: online, active: active, asleep: asleep,
+                           mirrorSource: source == kCGNullDirectDisplay ? nil : source, builtin: builtin,
                            vendor: vendor, model: model, serial: CGDisplaySerialNumber(id))
         }
         .sorted { ($0.builtin ? 0 : 1, $0.name) < ($1.builtin ? 0 : 1, $1.name) }
-        return DisplaySnapshot(displays: displays, activeIDs: Set(active).intersection(online),
+        return DisplaySnapshot(displays: displays, activeIDs: activeIDs,
                                hardware: hardware, lidClosed: isLidClosed())
     }
 
-    private static func displayIDs(
+    static func displayIDs(
         _ list: (UInt32, UnsafeMutablePointer<CGDirectDisplayID>?, UnsafeMutablePointer<UInt32>?) -> CGError
     ) -> [CGDirectDisplayID]? {
         var count: UInt32 = 0
@@ -230,21 +267,32 @@ final class DisplayManager {
         return accepted
     }
 
+    // Başarısız sorgu boş ekran listesi değildir. Bir kez yeniden oku.
+    @MainActor
+    private func recoverySnapshot() async -> DisplaySnapshot? {
+        if let state = readSnapshot() { return state }
+        await waitForRefresh()
+        return readSnapshot()
+    }
+
     /// Zamanlayıcı ve ekran değişikliği bildirimleri aynı kurtarmayı tekrar başlatmasın.
     @MainActor
     func restoreIfNoActiveDisplay(atLaunch: Bool = false) async {
-        guard !recovering, var state = readSnapshot() else { return }
+        guard !recovering else { return }
+        recovering = true
+        defer { recovering = false }
+
+        guard var state = await recoverySnapshot() else { return }
         if state.hasUsableDisplay {
             recoveryAttempts.removeAll()
             // Eski bir sürümde kapatılmış dahili ekranı açılışta geri aç.
-            if atLaunch, let panel = state.displays.first(where: { $0.builtin && state.canRestore($0) }) {
+            if atLaunch, !state.shouldDeferRecovery,
+               let panel = state.displays.first(where: { $0.builtin && state.canRestore($0) }) {
                 _ = enableForRecovery(panel.id)
             }
             return
         }
-
-        recovering = true
-        defer { recovering = false }
+        guard !state.shouldDeferRecovery else { return }
 
         // Yalnızca güncel listede doğrulanan ekranları dene. Kaydedilmiş kimlik eski olabilir.
         // Ekran geri gelene veya bağlantı değişene kadar her adaya en fazla iki şans ver.
@@ -262,13 +310,14 @@ final class DisplayManager {
             recoveryAttempts[id] = (candidate, attempts + 1)
 
             // Başarılı yapılandırma henüz görüntü geldiği anlamına gelmez.
-            if enableForRecovery(id) { await waitForActivation() }
-            guard let current = readSnapshot() else { return }
+            if enableForRecovery(id) { await waitForRefresh() }
+            guard let current = await recoverySnapshot() else { return }
             if current.hasUsableDisplay {
                 recoveryAttempts.removeAll()
                 log.notice("Usable display confirmed after trying \(id)")
                 return
             }
+            guard !current.shouldDeferRecovery else { return }
             state = current
         }
     }
@@ -350,7 +399,7 @@ final class DisplayRowView: NSView {
             accessibilityDescription: nil)!)
         icon.contentTintColor = .secondaryLabelColor
         label.lineBreakMode = .byTruncatingTail
-        toggle.state = display.active ? .on : .off
+        toggle.state = display.isOn ? .on : .off
         toggle.target = self
         toggle.action = #selector(switchChanged)
 
@@ -377,11 +426,17 @@ final class DisplayRowView: NSView {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let manager: DisplayManager
+    private let scheduleRefresh: (DispatchWorkItem) -> Void
+    private weak var openMenu: NSMenu?
     private var statusItem: NSStatusItem!
     private var appNapBlocker: NSObjectProtocol?
 
-    init(manager: DisplayManager = DisplayManager()) {
+    init(manager: DisplayManager = DisplayManager(),
+         scheduleRefresh: @escaping (DispatchWorkItem) -> Void = {
+             DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: $0)
+         }) {
         self.manager = manager
+        self.scheduleRefresh = scheduleRefresh
         super.init()
     }
 
@@ -397,9 +452,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
             Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue().scheduleSafetyCheck()
         }, Unmanaged.passUnretained(self).toOpaque())
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(scheduleSafetyCheck),
-            name: NSWorkspace.didWakeNotification, object: nil)
+        observeWake(in: NSWorkspace.shared.notificationCenter)
         // Değişiklik bildirimi kaçarsa kullanıcı ekransız kalmasın diye ayrıca düzenli kontrol.
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.manager.restoreIfNoActiveDisplay() }
@@ -433,21 +486,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var safetyCheck: DispatchWorkItem?
 
+    func observeWake(in center: NotificationCenter) {
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            center.addObserver(self, selector: #selector(scheduleSafetyCheck), name: name, object: nil)
+        }
+    }
+
     /// Değişiklikler art arda geldiği için sistem durulunca tek sefer kontrol eder.
     @objc func scheduleSafetyCheck() {
         safetyCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
+            if let menu = self?.openMenu { self?.populateMenu(menu) }
             Task { @MainActor in await self?.manager.restoreIfNoActiveDisplay() }
         }
         safetyCheck = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        scheduleRefresh(work)
     }
+
+    func menuWillOpen(_ menu: NSMenu) { openMenu = menu }
+    func menuDidClose(_ menu: NSMenu) { openMenu = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         populateMenu(menu)
     }
 
-    private func populateMenu(_ menu: NSMenu, error: Error? = nil) {
+    private func populateMenu(_ menu: NSMenu, error: Error? = nil, retry: Bool = true) {
         menu.removeAllItems()
         let state = manager.snapshot()
         let title = error?.localizedDescription ?? (state == nil ? DisplayChangeError.unavailable.localizedDescription
@@ -455,6 +518,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
+        if state == nil && retry {
+            scheduleRefresh(DispatchWorkItem { [weak self, weak menu, weak header] in
+                guard let menu, let header, menu.items.first === header else { return }
+                self?.populateMenu(menu, retry: false)
+            })
+        }
 
         // Dahili ekran menüden kapatılamaz.
         let displays = state?.displays.filter { !$0.builtin } ?? []
@@ -467,7 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         for display in displays {
             let row = DisplayRowView(display: display)
-            if display.active, let refusal = state?.disableRefusal(for: display) {
+            if let refusal = state?.changeRefusal(for: display) {
                 row.toggle.isEnabled = false
                 row.toolTip = refusal.localizedDescription
             }
@@ -493,7 +562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try manager.setEnabled(row.display, row.toggle.state == .on)
             menu.cancelTracking()
         } catch {
-            row.toggle.state = row.display.active ? .on : .off
+            row.toggle.state = row.display.isOn ? .on : .off
             populateMenu(menu, error: error)
         }
     }
