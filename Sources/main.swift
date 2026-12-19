@@ -18,7 +18,7 @@ func CGSGetDisplayList(_ maxCount: UInt32, _ displays: UnsafeMutablePointer<CGDi
 
 struct Display {
     let id: CGDirectDisplayID
-    let name: String
+    var name: String
     let online: Bool
     let active: Bool
     let asleep: Bool
@@ -40,15 +40,47 @@ struct Display {
 struct AttachedHardware {
     let vendor: UInt32
     let product: UInt32?
+    var serial: UInt32 = 0
     var name: String? = nil
 
-    func matches(vendor: UInt32, model: UInt32) -> Bool {
-        self.vendor == vendor && (product == nil || product == model)
+    private struct Model: Hashable {
+        let vendor: UInt32
+        let product: UInt32
     }
 
-    // Menüde ad bulmak için üretici yeterli olabilir. Kapatmadan önce modeli de doğrula.
-    func confirms(_ display: Display) -> Bool {
-        vendor == display.vendor && product == display.model
+    static func match(_ displays: [Display], to hardware: [AttachedHardware]) -> [CGDirectDisplayID: AttachedHardware] {
+        let candidates = displays.filter { $0.id != 0 && $0.vendor != 0 && $0.model != 0 }
+        let groups = Dictionary(grouping: candidates) { Model(vendor: $0.vendor, product: $0.model) }
+        var matches: [CGDirectDisplayID: AttachedHardware] = [:]
+        for (model, group) in groups {
+            // Ürün kimliği olmayan bir kayıt aynı üreticinin her modeline ait olabilir.
+            var available = hardware.filter { $0.vendor == model.vendor && $0.product == model.product }
+
+            // Her iki listede de benzersiz olan seri numaralarını önce ayır.
+            let bySerial = Dictionary(grouping: group, by: \.serial)
+            for (serial, screens) in bySerial where serial != 0 && screens.count == 1 {
+                let indices = available.indices.filter { available[$0].serial == serial }
+                if indices.count == 1 {
+                    matches[screens[0].id] = available.remove(at: indices[0])
+                }
+            }
+
+            // Eksik/tekrarlanan seri numaralarında eski bir kimliği ayırt edemeyiz.
+            // Kalan grubun tamamı bire bir eşleşmedikçe hiçbirini doğrulama.
+            let remaining = group.filter { matches[$0.id] == nil }
+            guard remaining.count == available.count else { continue }
+            var tentative: [CGDirectDisplayID: AttachedHardware] = [:]
+            // Seri numarası bilinmeyen ekranlar en son, boşta kalan bağlantıları alır.
+            for display in remaining.sorted(by: { $0.serial > $1.serial }) {
+                guard let index = available.firstIndex(where: { $0.serial == display.serial })
+                        ?? available.firstIndex(where: { $0.serial == 0 || display.serial == 0 }) else { break }
+                tentative[display.id] = available.remove(at: index)
+            }
+            if tentative.count == remaining.count {
+                matches.merge(tentative) { current, _ in current }
+            }
+        }
+        return matches
     }
 }
 
@@ -78,22 +110,47 @@ enum DisplayChangeError: LocalizedError {
 struct DisplaySnapshot {
     let displays: [Display]
     let activeIDs: Set<CGDirectDisplayID>
-    let hardware: [AttachedHardware]
+    private let connections: [CGDirectDisplayID: AttachedHardware]
     let lidClosed: Bool?
+
+    init(displays: [Display], activeIDs: Set<CGDirectDisplayID>, hardware: [AttachedHardware], lidClosed: Bool?) {
+        self.displays = displays
+        self.activeIDs = activeIDs
+        self.connections = AttachedHardware.match(displays, to: hardware)
+        self.lidClosed = lidClosed
+    }
+
+    var menuDisplays: [Display] {
+        var external = displays.filter { !$0.builtin && isAttached($0) }
+        for i in external.indices where external[i].name.isEmpty {
+            let id = external[i].id
+            external[i].name = connections[id]?.name
+                ?? String(format: NSLocalizedString("Display %u", comment: "Fallback display name"), id)
+        }
+        // Yeniden bağlanınca ekran kimliği değişse de seri numarası sıralamayı korur.
+        external.sort { ($0.name, $0.serial, $0.id) < ($1.name, $1.serial, $1.id) }
+        let groups = Dictionary(grouping: external.indices) { external[$0].name }
+        for indices in groups.values where indices.count > 1 {
+            for (offset, i) in indices.enumerated() {
+                external[i].name = "\(offset + 1) · \(external[i].name)"
+            }
+        }
+        return external
+    }
 
     private func isAttached(_ display: Display) -> Bool {
         guard display.id != 0, display.vendor != 0 else { return false }
         if display.builtin { return lidClosed == false }
-        return hardware.contains { $0.confirms(display) }
+        return connections[display.id] != nil
     }
 
-    private func isIndependentOutput(_ display: Display) -> Bool {
-        display.online && display.active && activeIDs.contains(display.id)
+    private func isUsable(_ display: Display) -> Bool {
+        isAttached(display) && display.online && display.active && activeIDs.contains(display.id)
             && !display.asleep && display.mirrorSource == nil
     }
 
     var hasUsableDisplay: Bool {
-        displays.contains { isIndependentOutput($0) && isAttached($0) }
+        displays.contains(where: isUsable)
     }
 
     private var isSleeping: Bool {
@@ -117,16 +174,9 @@ struct DisplaySnapshot {
         if target.mirrorSource != nil { return .mirrored }
         if !target.isOn { return canRestore(target) ? nil : .unavailable }
         guard !target.builtin else { return .builtin }
-        guard isIndependentOutput(target), target.vendor != 0,
-              let connection = hardware.firstIndex(where: { $0.confirms(target) }) else { return .changed }
+        guard isUsable(target) else { return .changed }
 
-        let hasAlternative = displays.contains { other in
-            guard other.id != target.id, isIndependentOutput(other),
-                  other.vendor != 0 else { return false }
-            if other.builtin { return lidClosed == false }
-            // Aynı model iki monitör için tek bir kablo bağlantısını iki kez sayma.
-            return hardware.indices.contains { $0 != connection && hardware[$0].confirms(other) }
-        }
+        let hasAlternative = displays.contains { $0.id != target.id && isUsable($0) }
         return hasAlternative ? nil : .lastDisplay
     }
 }
@@ -182,8 +232,8 @@ final class DisplayManager {
         guard activeIDs.isSubset(of: onlineIDs) else { return nil }
         let ids = onlineIDs.union(all)
 
-        // Kapalı ekran fişi çekilince de sistem listesinde kalır; kabloyla bağlı olmayanları gösterme.
-        let displays = ids.compactMap { id -> Display? in
+        // Fişi çekilen ekranın kimliği listede kalabilir. Tüm kimlikleri birlikte eşleştir.
+        let displays = ids.map { id in
             // Açık/kapalı durumu her zaman sistemden: macOS ekranı kendisi de geri açabilir
             // (örneğin fişi çekilip yeniden takılınca).
             let online = onlineIDs.contains(id)
@@ -193,14 +243,10 @@ final class DisplayManager {
             let builtin = CGDisplayIsBuiltin(id) != 0
             let vendor = CGDisplayVendorNumber(id)
             let model = CGDisplayModelNumber(id)
-            let attached = hardware.first { $0.matches(vendor: vendor, model: model) }
-            guard online || active || builtin || attached != nil else { return nil }
-            let name = names[String(id)] ?? attached?.name ?? String(format: NSLocalizedString("Display %u", comment: "Fallback display name"), id)
-            return Display(id: id, name: name, online: online, active: active, asleep: asleep,
+            return Display(id: id, name: names[String(id)] ?? "", online: online, active: active, asleep: asleep,
                            mirrorSource: source == kCGNullDirectDisplay ? nil : source, builtin: builtin,
                            vendor: vendor, model: model, serial: CGDisplaySerialNumber(id))
         }
-        .sorted { ($0.builtin ? 0 : 1, $0.name) < ($1.builtin ? 0 : 1, $1.name) }
         return DisplaySnapshot(displays: displays, activeIDs: activeIDs,
                                hardware: hardware, lidClosed: isLidClosed())
     }
@@ -234,6 +280,8 @@ final class DisplayManager {
             var connections: [AttachedHardware] = []
             var iterator: io_iterator_t = 0
             guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(serviceClass), &iterator) == KERN_SUCCESS else { return nil }
+            // Eşleşen servis yoksa başarılı sorgu boş bir tanıtıcı döndürebilir.
+            guard iterator != 0 else { continue }
             defer { IOObjectRelease(iterator) }
             while case let service = IOIteratorNext(iterator), service != 0 {
                 defer { IOObjectRelease(service) }
@@ -242,11 +290,13 @@ final class DisplayManager {
                    let product = attributes["ProductAttributes"] as? [String: Any],
                    let vendor = (product["LegacyManufacturerID"] as? NSNumber)?.uint32Value {
                     connections.append(AttachedHardware(vendor: vendor, product: (product["ProductID"] as? NSNumber)?.uint32Value,
+                                                        serial: (product["SerialNumber"] as? NSNumber)?.uint32Value ?? 0,
                                                         name: product["ProductName"] as? String))
                 } else if serviceClass == "IODisplayConnect",
                           let info = IODisplayCreateInfoDictionary(service, 0)?.takeRetainedValue() as? [String: Any],
                           let vendor = (info[kDisplayVendorID] as? NSNumber)?.uint32Value {
-                    connections.append(AttachedHardware(vendor: vendor, product: (info[kDisplayProductID] as? NSNumber)?.uint32Value))
+                    connections.append(AttachedHardware(vendor: vendor, product: (info[kDisplayProductID] as? NSNumber)?.uint32Value,
+                                                        serial: (info[kDisplaySerialNumber] as? NSNumber)?.uint32Value ?? 0))
                 }
             }
             guard IOIteratorIsValid(iterator) != 0 else { return nil }
@@ -526,7 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // Dahili ekran menüden kapatılamaz.
-        let displays = state?.displays.filter { !$0.builtin } ?? []
+        let displays = state?.menuDisplays ?? []
         if state != nil && displays.isEmpty {
             let text = NSLocalizedString("No external displays", comment: "Empty menu state")
             let empty = NSMenuItem(title: text, action: nil, keyEquivalent: "")

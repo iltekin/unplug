@@ -40,16 +40,16 @@ private final class FakeDisplays {
 
 private func display(_ id: UInt32, builtin: Bool = false, active: Bool = true,
                      online: Bool? = nil, asleep: Bool = false, mirrorSource: UInt32? = nil,
-                     vendor: UInt32 = 1, serial: UInt32 = 1) -> Display {
-    Display(id: id, name: "Display \(id)", online: online ?? active, active: active,
+                     vendor: UInt32 = 1, model: UInt32? = nil, serial: UInt32 = 1, name: String? = nil) -> Display {
+    Display(id: id, name: name ?? "Display \(id)", online: online ?? active, active: active,
             asleep: asleep, mirrorSource: mirrorSource, builtin: builtin,
-            vendor: vendor, model: id, serial: serial)
+            vendor: vendor, model: model ?? id, serial: serial)
 }
 
 private func snapshot(_ displays: [Display], lidClosed: Bool? = true,
                       attached: [Display]? = nil, activeIDs: Set<UInt32>? = nil) -> DisplaySnapshot {
     let hardware = (attached ?? displays).filter { !$0.builtin }.map {
-        AttachedHardware(vendor: $0.vendor, product: $0.model)
+        AttachedHardware(vendor: $0.vendor, product: $0.model, serial: $0.serial)
     }
     return DisplaySnapshot(displays: displays, activeIDs: activeIDs ?? Set(displays.filter(\.active).map(\.id)),
                            hardware: hardware, lidClosed: lidClosed)
@@ -97,9 +97,7 @@ func runDisplayTests() async {
                       AttachedHardware(vendor: b.vendor, product: nil)]
     expectRefusal(.lastDisplay, DisplaySnapshot(displays: [a, b], activeIDs: [a.id, b.id],
                                                hardware: incomplete, lidClosed: true))
-    let identical = Display(id: b.id, name: a.name, online: true, active: true,
-                            asleep: false, mirrorSource: nil, builtin: false,
-                            vendor: a.vendor, model: a.model, serial: 2)
+    let identical = display(b.id, model: a.model, serial: 2, name: a.name)
     expectRefusal(.lastDisplay, snapshot([a, identical], attached: [a]))
     print("Direct manager refusals passed")
 
@@ -171,6 +169,7 @@ func runDisplayTests() async {
     precondition(fake.requests == [Request(id: a.id, enabled: true)])
     print("Allowed disconnects and re-enabling passed")
 
+    await testIdenticalDisplays()
     testMenuRefresh()
     await testDisplayTransitions()
     await testEnumerationErrors()
@@ -178,6 +177,123 @@ func runDisplayTests() async {
         await testRecovery(logging: logging)
         print("Display recovery passed with logging \(logging ? "enabled" : "disabled")")
     }
+}
+
+@MainActor
+private func testIdenticalDisplays() async {
+    let fake = FakeDisplays()
+    let delegate = AppDelegate(manager: fake.manager)
+    let menu = NSMenu()
+
+    func rows(_ state: DisplaySnapshot) -> [DisplayRowView] {
+        fake.state = state
+        delegate.menuNeedsUpdate(menu)
+        return menu.items.compactMap { $0.view as? DisplayRowView }
+    }
+
+    func click(_ row: DisplayRowView) {
+        precondition(row.toggle.isEnabled)
+        row.toggle.state = row.toggle.state == .on ? .off : .on
+        precondition(row.toggle.sendAction(row.toggle.action, to: row.toggle.target))
+    }
+
+    let left = display(10, model: 42, serial: 101, name: "Twin")
+    let right = display(20, model: 42, serial: 202, name: "Twin")
+    for (removed, kept) in [(left, right), (right, left)] {
+        let pair = [removed, kept]
+        let both = snapshot(pair, attached: [kept, removed])
+        let connected = rows(both)
+        precondition(connected.map(\.display.id) == [left.id, right.id])
+        precondition(connected.map(\.display.name) == ["1 · Twin", "2 · Twin"])
+        precondition(connected.allSatisfy { $0.toggle.isEnabled && $0.toggle.state == .on })
+        click(connected.first { $0.display.id == removed.id }!)
+        precondition(fake.requests == [Request(id: removed.id, enabled: false)])
+        fake.requests.removeAll()
+
+        let off = display(removed.id, active: false, model: 42, serial: removed.serial, name: "Twin")
+        let oneOff = rows(snapshot([kept, off]))
+        precondition(oneOff.count == 2 && !oneOff.first { $0.display.id == kept.id }!.toggle.isEnabled)
+        click(oneOff.first { $0.display.id == off.id }!)
+        precondition(fake.requests == [Request(id: off.id, enabled: true)])
+        fake.requests.removeAll()
+
+        // Both IDs remain active after pulling a cable. Neither stale switch may act.
+        let unplugged = snapshot(pair, attached: [kept])
+        for target in pair {
+            let stale = rows(both).first { $0.display.id == target.id }!
+            fake.state = unplugged
+            click(stale)
+            precondition(fake.requests.isEmpty && stale.toggle.state == .on)
+        }
+        let survivor = rows(unplugged)
+        precondition(survivor.count == 1 && survivor[0].display.id == kept.id)
+        precondition(survivor[0].display.name == "Twin" && !survivor[0].toggle.isEnabled)
+        precondition(unplugged.hasUsableDisplay && unplugged.changeRefusal(for: kept) == .lastDisplay)
+        precondition(rows(snapshot([off, kept], attached: [kept])).map(\.display.id) == [kept.id])
+
+        // A stale active twin must not mask the only connected screen being off.
+        let outage = snapshot([kept, off], attached: [off])
+        precondition(!outage.hasUsableDisplay && outage.canRestore(off))
+        fake.state = outage
+        fake.onWait = { [unowned fake] in fake.state = snapshot(pair, attached: [removed]) }
+        await fake.manager.restoreIfNoActiveDisplay()
+        precondition(fake.requests == [Request(id: off.id, enabled: true)])
+        fake.requests.removeAll()
+
+        // Reconnecting under a new ID can temporarily duplicate the old serial.
+        let new = display(30, model: 42, serial: removed.serial, name: "Twin")
+        let overlap = snapshot(pair + [new], attached: [kept, new])
+        precondition(overlap.menuDisplays.map(\.id) == [kept.id])
+        precondition(overlap.changeRefusal(for: kept) == .lastDisplay)
+        let reconnected = rows(snapshot([new, kept]))
+        precondition(reconnected.map(\.display.name) == connected.map(\.display.name))
+        precondition(reconnected.map(\.display.id) == connected.map { $0.display.id == removed.id ? new.id : kept.id })
+        precondition(reconnected.allSatisfy { $0.toggle.isEnabled })
+        click(reconnected.first { $0.display.id == new.id }!)
+        precondition(fake.requests == [Request(id: new.id, enabled: false)])
+        fake.requests.removeAll()
+    }
+    print("Identical display switches, stale IDs, reconnection and recovery passed")
+    testAmbiguousConnections()
+}
+
+private func testAmbiguousConnections() {
+    for serial: UInt32 in [0, 7] {
+        let first = display(1, model: 42, serial: serial)
+        let second = display(2, model: 42, serial: serial)
+        let both = snapshot([first, second])
+        precondition(both.menuDisplays.count == 2)
+        precondition(both.changeRefusal(for: first) == nil && both.changeRefusal(for: second) == nil)
+        let off = display(2, active: false, model: 42, serial: serial)
+        for other in [second, off] {
+            let uncertain = snapshot([first, other], attached: [other])
+            precondition(uncertain.menuDisplays.isEmpty && !uncertain.hasUsableDisplay)
+            precondition(!uncertain.canRestore(other) && uncertain.changeRefusal(for: first) != nil)
+            let only = display(3)
+            let state = snapshot([first, only, other], attached: [only, other])
+            precondition(state.changeRefusal(for: only) == .lastDisplay)
+        }
+    }
+
+    let unknown = display(1, model: 42, serial: 0, name: "")
+    let known = display(2, model: 42, serial: 99, name: "")
+    let exact = AttachedHardware(vendor: 1, product: 42, serial: 99, name: "Right")
+    let anonymous = AttachedHardware(vendor: 1, product: 42, name: "Left")
+    let incomplete = AttachedHardware(vendor: 1, product: nil)
+    func match(_ hardware: [AttachedHardware]) -> DisplaySnapshot {
+        DisplaySnapshot(displays: [unknown, known], activeIDs: [1, 2], hardware: hardware, lidClosed: true)
+    }
+    for connections in [[exact, anonymous], [anonymous, exact]] {
+        let state = match(connections)
+        precondition(state.menuDisplays.map(\.name) == ["Left", "Right"])
+        precondition(state.menuDisplays.map(\.id) == [unknown.id, known.id])
+    }
+    precondition(match([incomplete]).menuDisplays.isEmpty)
+    precondition(match([exact, incomplete]).menuDisplays.map(\.id) == [known.id])
+    precondition(match([exact, incomplete]).changeRefusal(for: known) == .lastDisplay)
+    let mismatch = snapshot([known], attached: [display(3, model: 42, serial: 100)])
+    precondition(mismatch.menuDisplays.isEmpty && !mismatch.hasUsableDisplay)
+    print("Missing, duplicated and conflicting hardware identifiers passed")
 }
 
 @MainActor
