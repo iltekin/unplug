@@ -16,6 +16,13 @@ done
 lipo -create build/Unplug-arm64 build/Unplug-x86_64 -output "$APP/Contents/MacOS/Unplug"
 rm build/Unplug-arm64 build/Unplug-x86_64
 
+# A direct import in either slice could prevent launch on a future macOS.
+imports=$(nm -arch all -u "$APP/Contents/MacOS/Unplug")
+if [[ "$imports" == *_CGSGetDisplayList* || "$imports" == *_CGSConfigureDisplayEnabled* ]]; then
+    echo "Unplug must resolve private display functions at runtime" >&2
+    exit 1
+fi
+
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

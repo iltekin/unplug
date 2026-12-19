@@ -15,6 +15,7 @@
 "About" = "About";
 "Turn displays on and off from the menu bar." = "Turn displays on and off from the menu bar.";
 "No external displays" = "No external displays";
+"Unplug can't switch displays on this version of macOS." = "Unplug can't switch displays on this version of macOS.";
 "Can't verify displays. Reopen the menu." = "Can't verify displays. Reopen the menu.";
 "Displays changed. Reopen the menu." = "Displays changed. Reopen the menu.";
 "Wake the displays to make changes." = "Wake the displays to make changes.";

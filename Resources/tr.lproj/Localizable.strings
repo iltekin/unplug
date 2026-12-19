@@ -15,6 +15,7 @@
 "About" = "Hakkında";
 "Turn displays on and off from the menu bar." = "Monitörleri menü çubuğundan açıp kapatın.";
 "No external displays" = "Harici monitör yok";
+"Unplug can't switch displays on this version of macOS." = "Unplug bu macOS sürümünde ekranları açıp kapatamıyor.";
 "Can't verify displays. Reopen the menu." = "Ekranlar doğrulanamadı. Menüyü yeniden açın.";
 "Displays changed. Reopen the menu." = "Ekranlar değişti. Menüyü yeniden açın.";
 "Wake the displays to make changes." = "Değişiklik yapmak için ekranları uyandırın.";

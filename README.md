@@ -70,13 +70,15 @@ You can also change this setting in **System Settings → General → Login Item
 
 ## How it works
 
-Unplug uses the private CoreGraphics function `CGSConfigureDisplayEnabled`, the same mechanism other display utilities use to disconnect a display in software. Changes are applied for the current session only, so a restart always brings every display back.
+Unplug uses two private CoreGraphics functions. `CGSGetDisplayList` finds displays even after they disappear from the list of online screens. `CGSConfigureDisplayEnabled` disconnects and reconnects them for the current login session only.
+
+Apple can change or remove these functions in a macOS update. Unplug checks for both at launch. If either is missing, the menu explains why display controls are unavailable. About, Launch at Login and Quit still work. Automatic recovery also needs both functions. If a display was already off, log out and back in or restart to end the session.
 
 Unplug checks for a usable screen at launch, after you turn a display on or off, when displays change and on wake. It groups notifications that arrive within a second of each other and retries up to twice if the result is unclear. Once the configuration settles with all connected displays on, hardware checks stop.
 
 If a connected display is off or Unplug still can't verify the configuration, it checks again after about a minute. This covers a missed notification when you unplug the last active screen and macOS still lists it as active. A new display or wake event cancels the wait.
 
-Because it relies on a private API, Unplug can't be distributed through the Mac App Store. It's signed with a Developer ID and notarized by Apple instead.
+Because it relies on private APIs, Unplug can't be distributed through the Mac App Store. It's signed with a Developer ID and notarized by Apple instead.
 
 ## Build from source
 
@@ -89,7 +91,7 @@ cd unplug
 open build/Unplug.app
 ```
 
-Run `./test.sh` to test the menu with simulated displays and login items. The tests leave your monitors and login preferences unchanged.
+The build checks both architectures for direct imports of the private functions. Run `./test.sh` to test the English and Turkish menus, including each missing function and both missing together. The tests simulate display changes and login items, leaving your monitors and login preferences unchanged.
 
 The app icon is generated from code. To regenerate it after a change:
 

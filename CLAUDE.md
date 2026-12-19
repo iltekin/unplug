@@ -1,6 +1,6 @@
 # Unplug
 
-macOS menu bar app (single file: `Sources/main.swift`) that disconnects external displays via the private `CGSConfigureDisplayEnabled` API. Built with `./build.sh`, no Xcode project.
+macOS menu bar app in `Sources/main.swift`. The `PrivateDisplayAPI` adapter resolves `CGSGetDisplayList` and `CGSConfigureDisplayEnabled` at runtime. Both are required for display controls and recovery. Built with `./build.sh`, no Xcode project.
 
 ## Releasing
 

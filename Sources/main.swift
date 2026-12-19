@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import IOKit
 import IOKit.graphics
 import OSLog
@@ -7,14 +8,52 @@ import ServiceManagement
 
 let repositoryURL = URL(string: "https://github.com/iltekin/unplug")!
 
-// Private CoreGraphics/SkyLight API: BetterDisplay'in "disconnect" özelliğinin kullandığı çağrı.
-// Ekranı yazılımsal olarak bağlantıdan koparır; monitöre giden sinyal kesilir.
-@_silgen_name("CGSConfigureDisplayEnabled")
-func CGSConfigureDisplayEnabled(_ config: CGDisplayConfigRef, _ display: CGDirectDisplayID, _ enabled: Bool) -> CGError
+// A disconnected display disappears from the public online list. Only offer
+// switching if we can both find it again and enable it.
+struct PrivateDisplayAPI {
+    typealias GetDisplayList = @convention(c) (
+        UInt32, UnsafeMutablePointer<CGDirectDisplayID>, UnsafeMutablePointer<UInt32>
+    ) -> CGError
+    typealias ConfigureEnabled = @convention(c) (CGDisplayConfigRef, CGDirectDisplayID, Bool) -> CGError
 
-// Kapatılmış ekranlar CGGetOnlineDisplayList'ten düşer; bu liste onları da içerir.
-@_silgen_name("CGSGetDisplayList")
-func CGSGetDisplayList(_ maxCount: UInt32, _ displays: UnsafeMutablePointer<CGDirectDisplayID>?, _ count: UnsafeMutablePointer<UInt32>) -> CGError
+    private let getDisplayList: GetDisplayList
+    private let configureEnabled: ConfigureEnabled
+
+    static let system: PrivateDisplayAPI? = {
+        // Search the process's already linked frameworks, including CoreGraphics.
+        guard let handle = dlopen(nil, RTLD_LAZY) else { return nil }
+        defer { dlclose(handle) }
+        return PrivateDisplayAPI { dlsym(handle, $0) }
+    }()
+
+    init?(lookup: (String) -> UnsafeMutableRawPointer?) {
+        guard let list = lookup("CGSGetDisplayList"),
+              let configure = lookup("CGSConfigureDisplayEnabled") else { return nil }
+        getDisplayList = unsafeBitCast(list, to: GetDisplayList.self)
+        configureEnabled = unsafeBitCast(configure, to: ConfigureEnabled.self)
+    }
+
+    func allDisplayIDs() -> [CGDirectDisplayID]? {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard getDisplayList(UInt32(ids.count), &ids, &count) == .success, count < ids.count else { return nil }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    func configure(_ id: CGDirectDisplayID, _ enabled: Bool,
+                   begin: (UnsafeMutablePointer<CGDisplayConfigRef?>) -> CGError = CGBeginDisplayConfiguration,
+                   cancel: (CGDisplayConfigRef) -> CGError = CGCancelDisplayConfiguration,
+                   complete: (CGDisplayConfigRef, CGConfigureOption) -> CGError = CGCompleteDisplayConfiguration) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard begin(&config) == .success, let config else { return false }
+        guard configureEnabled(config, id, enabled) == .success else {
+            _ = cancel(config)
+            return false
+        }
+        // Completion consumes the configuration even when the commit fails.
+        return complete(config, .forSession) == .success
+    }
+}
 
 struct Display {
     let id: CGDirectDisplayID
@@ -202,8 +241,14 @@ final class DisplayManager {
     private let waitForRefresh: @MainActor () async -> Void
     private let log: Logger
 
-    init(readSnapshot: @escaping () -> DisplaySnapshot? = DisplayManager.systemSnapshot,
-         configure: @escaping (CGDirectDisplayID, Bool) -> Bool = DisplayManager.configureDisplay,
+    convenience init?(api: PrivateDisplayAPI? = PrivateDisplayAPI.system) {
+        guard let api else { return nil }
+        self.init(readSnapshot: { DisplayManager.systemSnapshot(api) },
+                  configure: { api.configure($0, $1) })
+    }
+
+    init(readSnapshot: @escaping () -> DisplaySnapshot?,
+         configure: @escaping (CGDirectDisplayID, Bool) -> Bool,
          waitForRefresh: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .seconds(1)) },
          log: Logger = Logger(subsystem: "com.iltekin.Unplug", category: "safety")) {
         self.readSnapshot = readSnapshot
@@ -230,7 +275,7 @@ final class DisplayManager {
         set { UserDefaults.standard.set(newValue, forKey: namesKey) }
     }
 
-    private static func systemSnapshot() -> DisplaySnapshot? {
+    private static func systemSnapshot(_ api: PrivateDisplayAPI) -> DisplaySnapshot? {
         let cachedNames = knownNames
         var names = cachedNames
         for screen in NSScreen.screens {
@@ -240,12 +285,13 @@ final class DisplayManager {
         }
         if names != cachedNames { knownNames = names }
 
-        guard let online = displayIDs(CGGetOnlineDisplayList), let all = allDisplayIDs(),
+        guard let online = displayIDs(CGGetOnlineDisplayList), let all = api.allDisplayIDs(),
               let hardware = attachedHardware(), let active = displayIDs(CGGetActiveDisplayList) else { return nil }
         let onlineIDs = Set(online)
         let activeIDs = Set(active)
-        guard activeIDs.isSubset(of: onlineIDs) else { return nil }
-        let ids = onlineIDs.union(all)
+        // A screen missing from the private list might be impossible to find once offline.
+        guard activeIDs.isSubset(of: onlineIDs), onlineIDs.isSubset(of: all) else { return nil }
+        let ids = onlineIDs.union(all.filter { CGDisplayVendorNumber($0) != 0 })
 
         // Fişi çekilen ekranın kimliği listede kalabilir. Tüm kimlikleri birlikte eşleştir.
         let displays = ids.map { id in
@@ -276,14 +322,6 @@ final class DisplayManager {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(capacity))
         guard list(capacity, &ids, &count) == .success, count == capacity - 1 else { return nil }
         return Array(ids.prefix(Int(count)))
-    }
-
-    /// Kapalılar dahil tüm ekranlar; üretici kimliği olmayan boş yer tutucular atlanır.
-    private static func allDisplayIDs() -> [CGDirectDisplayID]? {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
-        var count: UInt32 = 0
-        guard CGSGetDisplayList(UInt32(ids.count), &ids, &count) == .success, count < ids.count else { return nil }
-        return ids.prefix(Int(count)).filter { CGDisplayVendorNumber($0) != 0 }
     }
 
     /// Kabloyla bağlı ekranların üretici/model kimlikleri. Apple Silicon'da her ekran çıkışının
@@ -397,17 +435,6 @@ final class DisplayManager {
         return IORegistryEntryCreateCFProperty(rootDomain, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
             .takeRetainedValue() as? Bool
     }
-
-    private static func configureDisplay(_ id: CGDirectDisplayID, _ enabled: Bool) -> Bool {
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
-        guard CGSConfigureDisplayEnabled(config, id, enabled) == .success else {
-            CGCancelDisplayConfiguration(config)
-            return false
-        }
-        // forSession: oturum kapanınca/yeniden başlatınca ekranlar kendiliğinden geri gelir.
-        return CGCompleteDisplayConfiguration(config, .forSession) == .success
-    }
 }
 
 protocol LoginService {
@@ -420,7 +447,7 @@ extension SMAppService: LoginService {}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let manager: DisplayManager
+    private let manager: DisplayManager?
     private let loginService: LoginService
     private let presentLoginAlert: @MainActor (NSAlert) -> Void
     private let scheduleRefresh: (DispatchWorkItem) -> Void
@@ -428,7 +455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingMenuError: Error?
     private var statusItem: NSStatusItem!
 
-    init(manager: DisplayManager = DisplayManager(),
+    init(manager: DisplayManager? = DisplayManager(),
          loginService: LoginService = SMAppService.mainApp,
          presentLoginAlert: @escaping @MainActor (NSAlert) -> Void = { alert in
              NSApp.activate(ignoringOtherApps: true)
@@ -453,6 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
+        guard manager != nil else { return }
         // Fiş çekme/takma gibi her ekran değişikliğinde ekransız kalıp kalmadığımızı kontrol et.
         CGDisplayRegisterReconfigurationCallback({ _, flags, userInfo in
             guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
@@ -504,6 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Değişiklikler art arda geldiği için sistem durulunca tek sefer kontrol eder.
     @objc func scheduleSafetyCheck() {
+        guard manager != nil else { return }
         fallback?.invalidate()
         fallback = nil
         if verification != nil {
@@ -532,7 +561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             process.endActivity(activity)
             verification = nil
         }
-        let state = await manager.restoreIfNoActiveDisplay(atLaunch: launchPending)
+        let state = await manager?.restoreIfNoActiveDisplay(atLaunch: launchPending)
         if state != nil || retries == 0 { launchPending = false }
         if let menu = openMenu { populateMenu(menu, state: state, retry: false) }
 
@@ -568,19 +597,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) { openMenu = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        populateMenu(menu, state: manager.snapshot(), error: pendingMenuError)
+        populateMenu(menu, state: manager?.snapshot(), error: pendingMenuError)
     }
 
     private func populateMenu(_ menu: NSMenu, state: DisplaySnapshot?, error: Error? = nil, retry: Bool = true) {
         // AppKit must not re-enable a protected display just because it has an action.
         menu.autoenablesItems = false
         menu.removeAllItems()
-        let title = error?.localizedDescription ?? (state == nil ? DisplayChangeError.unavailable.localizedDescription
-            : NSLocalizedString("Displays", comment: "Menu header"))
+        let title: String
+        if manager == nil {
+            title = NSLocalizedString("Unplug can't switch displays on this version of macOS.", comment: "Required display functions are missing")
+        } else {
+            title = error?.localizedDescription ?? (state == nil ? DisplayChangeError.unavailable.localizedDescription
+                : NSLocalizedString("Displays", comment: "Menu header"))
+        }
         let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
-        if state == nil && retry {
+        if let manager, state == nil && retry {
             scheduleRefresh(DispatchWorkItem { [weak self, weak menu, weak header] in
                 guard let self, let menu, let header, menu.items.first === header else { return }
                 populateMenu(menu, state: manager.snapshot(), retry: false)
@@ -691,7 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleDisplay(_ item: NSMenuItem) {
-        guard item.isEnabled, let menu = item.menu, let display = item.representedObject as? Display else { return }
+        guard let manager, item.isEnabled, let menu = item.menu, let display = item.representedObject as? Display else { return }
         do {
             try manager.setEnabled(display, !display.isOn)
             toggled = display

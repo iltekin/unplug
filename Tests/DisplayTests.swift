@@ -204,6 +204,7 @@ func runDisplayTests() async {
     print("Allowed disconnects and re-enabling passed")
 
     testNativeMenu()
+    testPrivateDisplayAPI()
     testLaunchAtLogin()
     await testIdenticalDisplays()
     await testMenuRefresh()
@@ -214,6 +215,97 @@ func runDisplayTests() async {
         await testRecovery(logging: logging)
         print("Display recovery passed with logging \(logging ? "enabled" : "disabled")")
     }
+}
+
+@MainActor
+private func testPrivateDisplayAPI() {
+    let list: PrivateDisplayAPI.GetDisplayList = { capacity, ids, count in
+        precondition(capacity >= 2)
+        ids[0] = 1
+        ids[1] = 2
+        count.pointee = 2
+        return .success
+    }
+    let configure: PrivateDisplayAPI.ConfigureEnabled = { config, id, enabled in
+        let request = UnsafeMutablePointer<Request?>(config)
+        request.pointee = Request(id: id, enabled: enabled)
+        return id == 1 ? .success : .failure
+    }
+    func resolve(_ list: PrivateDisplayAPI.GetDisplayList?, _ configure: PrivateDisplayAPI.ConfigureEnabled?) -> PrivateDisplayAPI? {
+        PrivateDisplayAPI { name in
+            switch name {
+            case "CGSGetDisplayList":
+                return list.map { unsafeBitCast($0, to: UnsafeMutableRawPointer.self) }
+            case "CGSConfigureDisplayEnabled":
+                return configure.map { unsafeBitCast($0, to: UnsafeMutableRawPointer.self) }
+            default: return nil
+            }
+        }
+    }
+
+    let turkish = UserDefaults.standard.stringArray(forKey: "AppleLanguages")?.first == "tr"
+    let message = turkish ? "Unplug bu macOS sürümünde ekranları açıp kapatamıyor."
+        : "Unplug can't switch displays on this version of macOS."
+    for api in [resolve(nil, configure), resolve(list, nil), resolve(nil, nil)] {
+        let manager = DisplayManager(api: api)
+        precondition(api == nil && manager == nil)
+        let delegate = AppDelegate(manager: manager, loginService: FakeLoginService(),
+                                   scheduleRefresh: { _ in fatalError("Unsupported system scheduled a retry") })
+        delegate.scheduleLaunchCheck()
+        let menu = NSMenu()
+        delegate.menuNeedsUpdate(menu)
+        menu.update()
+        precondition(menu.displayItems.isEmpty && menu.items[0].title == message && !menu.items[0].isEnabled)
+        let about = menu.item(withTitle: turkish ? "Hakkında" : "About")!
+        let quit = menu.item(withTitle: turkish ? "Çıkış" : "Quit")!
+        precondition(about.isEnabled && about.action == NSSelectorFromString("showAbout"))
+        precondition(about.target === delegate && delegate.responds(to: about.action))
+        precondition(quit.isEnabled && quit.action == #selector(NSApplication.terminate(_:)) && quit.keyEquivalent == "q")
+        precondition(NSApp.target(forAction: quit.action!, to: quit.target, from: quit) as? NSApplication === NSApp)
+    }
+    print("Unsupported menu passed for all three missing API combinations (\(turkish ? "tr" : "en"))")
+
+    let failedList: PrivateDisplayAPI.GetDisplayList = { _, _, _ in .failure }
+    let fullList: PrivateDisplayAPI.GetDisplayList = { capacity, _, count in
+        count.pointee = capacity
+        return .success
+    }
+    precondition(resolve(failedList, configure)!.allDisplayIDs() == nil)
+    precondition(resolve(fullList, configure)!.allDisplayIDs() == nil)
+    let api = resolve(list, configure)!
+    precondition(api.allDisplayIDs() == [1, 2])
+    precondition(!api.configure(1, false, begin: { _ in .failure },
+                                cancel: { _ in fatalError() }, complete: { _, _ in fatalError() }))
+
+    // Store the staged change in a fake configuration. No real monitor is switched.
+    func transaction(_ id: UInt32, _ enabled: Bool, completion: CGError = .success) -> Bool {
+        var request: Request?
+        var cancellations = 0
+        var completions = 0
+        let result = withUnsafeMutablePointer(to: &request) { pointer in
+            let config = OpaquePointer(pointer)
+            return api.configure(id, enabled, begin: {
+                $0.pointee = config
+                return .success
+            }, cancel: {
+                precondition($0 == config)
+                cancellations += 1
+                return .success
+            }, complete: {
+                precondition($0 == config && $1 == .forSession)
+                completions += 1
+                return completion
+            })
+        }
+        precondition(request == Request(id: id, enabled: enabled))
+        precondition(cancellations == (id == 1 ? 0 : 1) && completions == (id == 1 ? 1 : 0))
+        return result
+    }
+    precondition(transaction(1, false))
+    precondition(transaction(1, true))
+    precondition(!transaction(2, false))
+    precondition(!transaction(1, false, completion: .failure))
+    print("Private enumeration, session disconnect/reconnect, cancellation and completion failures passed")
 }
 
 @MainActor

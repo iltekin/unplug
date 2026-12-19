@@ -389,7 +389,11 @@
           </details>
           <details>
             <summary>Why isn't it on the Mac App Store?</summary>
-            <p>Disconnecting a display relies on a private macOS function (<code>CGSConfigureDisplayEnabled</code>) that App Store apps aren't allowed to use. Unplug is signed with a Developer ID and notarized by Apple instead, so it opens without warnings.</p>
+            <p>Unplug uses two private macOS functions to find disconnected displays (<code>CGSGetDisplayList</code>) and switch them off or on (<code>CGSConfigureDisplayEnabled</code>). App Store apps can’t use these functions. Unplug is signed with a Developer ID and notarized by Apple.</p>
+          </details>
+          <details>
+            <summary>Why are display controls unavailable on my version of macOS?</summary>
+            <p>A macOS update can remove a function Unplug needs to find or control displays. Unplug still opens, but it can’t turn displays off or back on. If a display was already off, log out and back in or restart to restore it.</p>
           </details>
           <details>
             <summary>How do I turn Launch at Login on or off?</summary>
