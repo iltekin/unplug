@@ -410,19 +410,38 @@ final class DisplayManager {
     }
 }
 
+protocol LoginService {
+    var status: SMAppService.Status { get }
+    func register() throws
+    func unregister() throws
+}
+
+extension SMAppService: LoginService {}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let manager: DisplayManager
+    private let loginService: LoginService
+    private let presentLoginAlert: @MainActor (NSAlert) -> Void
     private let scheduleRefresh: (DispatchWorkItem) -> Void
     private weak var openMenu: NSMenu?
     private var pendingMenuError: Error?
     private var statusItem: NSStatusItem!
 
     init(manager: DisplayManager = DisplayManager(),
+         loginService: LoginService = SMAppService.mainApp,
+         presentLoginAlert: @escaping @MainActor (NSAlert) -> Void = { alert in
+             NSApp.activate(ignoringOtherApps: true)
+             if alert.runModal() == .alertFirstButtonReturn {
+                 SMAppService.openSystemSettingsLoginItems()
+             }
+         },
          scheduleRefresh: @escaping (DispatchWorkItem) -> Void = {
              DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: $0)
          }) {
         self.manager = manager
+        self.loginService = loginService
+        self.presentLoginAlert = presentLoginAlert
         self.scheduleRefresh = scheduleRefresh
         super.init()
     }
@@ -443,11 +462,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observeWake(in: NSWorkspace.shared.notificationCenter)
         observeScreenChanges(in: .default)
         scheduleLaunchCheck()
-
-        // Bilgisayar her açıldığında Unplug da açılsın.
-        if SMAppService.mainApp.status != .enabled {
-            try? SMAppService.mainApp.register()
-        }
     }
 
     @objc private func showAbout() {
@@ -608,11 +622,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        let login = NSMenuItem(title: "", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
+        login.target = self
+        updateLoginItem(login, status: loginService.status)
+        menu.addItem(login)
+
         let about = NSMenuItem(title: NSLocalizedString("About", comment: "About menu item"), action: #selector(showAbout), keyEquivalent: "")
         about.target = self
         about.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: nil)
         menu.addItem(about)
         menu.addItem(NSMenuItem(title: NSLocalizedString("Quit", comment: "Quit menu item"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    private func updateLoginItem(_ item: NSMenuItem, status: SMAppService.Status) {
+        item.representedObject = status
+        item.state = status == .enabled ? .on : .off
+        item.isEnabled = true
+        switch status {
+        // A fresh app can report .notFound until the user first registers it.
+        case .enabled, .notRegistered, .notFound:
+            item.title = NSLocalizedString("Launch at Login", comment: "Login item toggle")
+        case .requiresApproval:
+            item.title = NSLocalizedString("Launch at Login (Approval Required)…", comment: "Show approval instructions")
+        @unknown default:
+            item.title = NSLocalizedString("Launch at Login (Unavailable)", comment: "Login service unavailable")
+            item.isEnabled = false
+        }
+    }
+
+    @objc private func toggleLaunchAtLogin(_ item: NSMenuItem) {
+        // A change in System Settings while the menu was open must never reverse the user's choice.
+        let status = loginService.status
+        guard item.isEnabled, item.representedObject as? SMAppService.Status == status else {
+            updateLoginItem(item, status: status)
+            return
+        }
+
+        var failure: Error?
+        do {
+            switch status {
+            case .enabled: try loginService.unregister()
+            case .notRegistered, .notFound: try loginService.register()
+            case .requiresApproval: break
+            @unknown default: return
+            }
+        } catch {
+            failure = error
+        }
+
+        let current = loginService.status
+        updateLoginItem(item, status: current)
+        let changed = status == .enabled ? (current == .notRegistered || current == .notFound) : current == .enabled
+        guard failure != nil || !changed else { return }
+
+        let alert = NSAlert()
+        if current == .requiresApproval {
+            alert.messageText = NSLocalizedString("Launch at Login needs your approval", comment: "Login approval title")
+            alert.informativeText = NSLocalizedString("To launch Unplug when you log in, allow it in Login Items in System Settings.", comment: "Login approval instructions")
+        } else {
+            alert.alertStyle = .warning
+            alert.messageText = NSLocalizedString("Couldn't change Launch at Login", comment: "Login item error")
+            alert.informativeText = failure?.localizedDescription
+                ?? NSLocalizedString("Check Unplug in Login Items in System Settings.", comment: "Unconfirmed login item change")
+        }
+        alert.addButton(withTitle: NSLocalizedString("Open Login Items", comment: "Open System Settings"))
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Dismiss login alert"))
+        presentLoginAlert(alert)
     }
 
     @objc private func toggleDisplay(_ item: NSMenuItem) {

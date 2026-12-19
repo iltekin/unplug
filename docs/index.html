@@ -292,6 +292,7 @@
             <label class="row"><input type="checkbox" checked data-monitor="big">27″ 4K Monitor</label>
             <label class="row"><input type="checkbox" checked data-monitor="small">Portable Display</label>
             <div class="sep"></div>
+            <label class="row"><input type="checkbox">Launch at Login</label>
             <div class="plain">About</div>
             <div class="plain">Quit</div>
           </div>
@@ -336,7 +337,7 @@
           <div class="feature">
             <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M3 8h18"/></svg></div>
             <h3>Lives in the menu bar</h3>
-            <p>No Dock icon, no windows. It launches at login and stays out of your way.</p>
+            <p>No Dock icon, no windows. Choose Launch at Login if you want Unplug to start automatically.</p>
           </div>
           <div class="feature">
             <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg></div>
@@ -360,8 +361,8 @@
             <p>Run <code>brew install --cask iltekin/tap/unplug</code> or <a href="https://github.com/iltekin/unplug/releases/latest">download the zip</a> and move Unplug to Applications.</p>
           </div>
           <div class="step">
-            <h3>Open it once</h3>
-            <p>Unplug appears in your menu bar and from now on starts automatically when you log in.</p>
+            <h3>Open Unplug</h3>
+            <p>Look for the two-displays icon in your menu bar.</p>
           </div>
           <div class="step">
             <h3>Choose a display</h3>
@@ -391,8 +392,12 @@
             <p>Disconnecting a display relies on a private macOS function (<code>CGSConfigureDisplayEnabled</code>) that App Store apps aren't allowed to use. Unplug is signed with a Developer ID and notarized by Apple instead, so it opens without warnings.</p>
           </details>
           <details>
-            <summary>How do I stop it from launching at login?</summary>
-            <p>Remove Unplug in System Settings → General → Login Items. To uninstall completely, run <code>brew uninstall --zap unplug</code> or drag the app to the Trash.</p>
+            <summary>How do I turn Launch at Login on or off?</summary>
+            <p>Choose Launch at Login in the Unplug menu. A checkmark means it’s on. If approval is required, choose Open Login Items to allow Unplug in System Settings. Changes you make there appear the next time you open the menu.</p>
+          </details>
+          <details>
+            <summary>How do I uninstall Unplug?</summary>
+            <p>Run <code>brew uninstall --zap unplug</code> or drag the app to the Trash.</p>
           </details>
         </div>
       </section>

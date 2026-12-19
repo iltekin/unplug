@@ -1,5 +1,22 @@
 import AppKit
 import OSLog
+import ServiceManagement
+
+private final class FakeLoginService: LoginService {
+    var status: SMAppService.Status = .notRegistered
+    var requests: [SMAppService.Status] = []
+    var result: (SMAppService.Status) throws -> SMAppService.Status = { $0 }
+
+    func register() throws {
+        requests.append(.enabled)
+        status = try result(.enabled)
+    }
+
+    func unregister() throws {
+        requests.append(.notRegistered)
+        status = try result(.notRegistered)
+    }
+}
 
 private struct Request: Equatable {
     let id: CGDirectDisplayID
@@ -125,7 +142,7 @@ func runDisplayTests() async {
 
     // Exercise the real menu row and action without launching the app or registering login items.
     _ = NSApplication.shared
-    let delegate = AppDelegate(manager: manager)
+    let delegate = AppDelegate(manager: manager, loginService: FakeLoginService())
     let menu = NSMenu()
     func staleClick(_ state: DisplaySnapshot?, expected: DisplayChangeError,
                     initial: DisplaySnapshot = snapshot([a, b])) {
@@ -187,6 +204,7 @@ func runDisplayTests() async {
     print("Allowed disconnects and re-enabling passed")
 
     testNativeMenu()
+    testLaunchAtLogin()
     await testIdenticalDisplays()
     await testMenuRefresh()
     await testVerification()
@@ -199,9 +217,93 @@ func runDisplayTests() async {
 }
 
 @MainActor
+private func testLaunchAtLogin() {
+    let displays = FakeDisplays()
+    displays.state = snapshot([])
+    let service = FakeLoginService()
+    var alerts: [NSAlert] = []
+    func launch() -> AppDelegate {
+        AppDelegate(manager: displays.manager, loginService: service, presentLoginAlert: { alerts.append($0) })
+    }
+    var delegate = launch()
+    let menu = NSMenu()
+    func openMenu() -> NSMenuItem {
+        delegate.menuNeedsUpdate(menu)
+        menu.update()
+        return menu.items.first { $0.representedObject is SMAppService.Status }!
+    }
+
+    let login = openMenu()
+    precondition(login.title == NSLocalizedString("Launch at Login", comment: ""))
+    precondition(login.state == .off && service.requests.isEmpty)
+    menu.activate(login)
+    precondition(login.state == .on && service.requests == [.enabled])
+    let enabled = openMenu()
+    precondition(enabled.state == .on)
+    menu.activate(enabled)
+    precondition(enabled.state == .off && service.requests == [.enabled, .notRegistered])
+    delegate = launch()
+    precondition(openMenu().state == .off && alerts.isEmpty)
+
+    // System Settings can change consent both between openings and during a click.
+    service.status = .enabled
+    let stale = openMenu()
+    precondition(stale.state == .on)
+    service.status = .notRegistered
+    menu.activate(stale)
+    precondition(stale.state == .off && openMenu().state == .off)
+    service.status = .requiresApproval
+    delegate = launch()
+    let approval = openMenu()
+    precondition(approval.state == .off && approval.title == NSLocalizedString("Launch at Login (Approval Required)…", comment: ""))
+    precondition(alerts.isEmpty)
+    menu.activate(approval)
+    precondition(alerts.count == 1 && alerts[0].buttons.first?.title == NSLocalizedString("Open Login Items", comment: ""))
+    precondition(service.requests == [.enabled, .notRegistered])
+
+    service.status = .notRegistered
+    service.result = { _ in .requiresApproval }
+    let pending = openMenu()
+    menu.activate(pending)
+    precondition(pending.state == .off && pending.title == approval.title)
+    precondition(alerts.count == 2 && alerts[1].messageText == alerts[0].messageText)
+    service.status = .enabled
+    precondition(openMenu().state == .on)
+
+    service.result = { _ in throw NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "Denied"]) }
+    for status in [SMAppService.Status.enabled, .notRegistered] {
+        service.status = status
+        let item = openMenu()
+        menu.activate(item)
+        precondition(item.state == (status == .enabled ? .on : .off))
+        precondition(alerts.last?.informativeText == "Denied")
+    }
+    precondition(alerts.count == 4)
+
+    // A request can return without error while the system leaves the setting off.
+    service.result = { _ in .notRegistered }
+    let unchanged = openMenu()
+    menu.activate(unchanged)
+    precondition(unchanged.state == .off && alerts.count == 5)
+    precondition(alerts.last?.informativeText == NSLocalizedString("Check Unplug in Login Items in System Settings.", comment: ""))
+
+    // A new app and an app removed in System Settings can both report .notFound.
+    service.status = .notFound
+    service.result = { $0 == .enabled ? .enabled : .notFound }
+    let fresh = openMenu()
+    precondition(fresh.state == .off)
+    menu.activate(fresh)
+    precondition(fresh.state == .on)
+    menu.activate(fresh)
+    precondition(fresh.state == .off && alerts.count == 5)
+    precondition(displays.requests.isEmpty)
+    print("Launch at Login toggles, relaunch, external changes, approval and failures passed")
+}
+
+@MainActor
 private func testNativeMenu() {
     let fake = FakeDisplays()
-    let delegate = AppDelegate(manager: fake.manager)
+    let delegate = AppDelegate(manager: fake.manager, loginService: FakeLoginService())
     let menu = NSMenu()
     let longName = "Çalışma Odası – Geniş Renk Gamlı Ultra Yüksek Çözünürlüklü Ekran"
     let active = display(1, name: longName)
@@ -262,7 +364,7 @@ private func testNativeMenu() {
 @MainActor
 private func testIdenticalDisplays() async {
     let fake = FakeDisplays()
-    let delegate = AppDelegate(manager: fake.manager)
+    let delegate = AppDelegate(manager: fake.manager, loginService: FakeLoginService())
     let menu = NSMenu()
 
     func rows(_ state: DisplaySnapshot) -> [NSMenuItem] {
@@ -374,7 +476,7 @@ private func testAmbiguousConnections() {
 private func testMenuRefresh() async {
     let fake = FakeDisplays()
     var pending: [DispatchWorkItem] = []
-    let delegate = AppDelegate(manager: fake.manager, scheduleRefresh: { pending.append($0) })
+    let delegate = AppDelegate(manager: fake.manager, loginService: FakeLoginService(), scheduleRefresh: { pending.append($0) })
     let center = NotificationCenter()
     delegate.observeWake(in: center)
     let menu = NSMenu()
@@ -409,7 +511,7 @@ private func testMenuRefresh() async {
 private func testVerification() async {
     let fake = FakeDisplays()
     var pending: [DispatchWorkItem] = []
-    let delegate = AppDelegate(manager: fake.manager, scheduleRefresh: { pending.append($0) })
+    let delegate = AppDelegate(manager: fake.manager, loginService: FakeLoginService(), scheduleRefresh: { pending.append($0) })
     let center = NotificationCenter()
     delegate.observeWake(in: center)
     delegate.observeScreenChanges(in: center)

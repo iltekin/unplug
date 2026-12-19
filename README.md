@@ -35,7 +35,7 @@ It's useful when you want to focus on one screen, hand a monitor to someone else
 - **Your built-in screen always stays on**, so unplugging a cable can never leave you without a screen.
 - **The last active display can't be turned off**, for example with the lid closed.
 - **Survives restarts gracefully.** Displays you turned off come back after you log out or restart.
-- **Launches at login** and stays out of your way: no Dock icon, no windows.
+- **Optional Launch at Login.** Unplug lives in the menu bar without a Dock icon.
 - **Universal binary** for Apple Silicon and Intel Macs.
 - **English and Turkish**, following your system language.
 - **Signed and notarized** by Apple, so it opens without Gatekeeper warnings.
@@ -64,7 +64,9 @@ Displays with the same name are numbered. If macOS still lists a monitor after y
 
 Sleeping displays and displays that mirror another screen stay marked as on. Their menu items are disabled during sleep or mirroring. Unplug refreshes the menu when the screens wake.
 
-To stop Unplug from launching at login, remove it in **System Settings → General → Login Items**.
+Choose **Launch at Login** in the Unplug menu to turn automatic startup on or off. A checkmark means it’s on. If the menu says **Approval Required**, choose that item, then **Open Login Items** to allow Unplug in System Settings.
+
+You can also change this setting in **System Settings → General → Login Items**. Unplug checks it each time you open the menu. If you turn it off, it stays off when you reopen Unplug.
 
 ## How it works
 
@@ -87,7 +89,7 @@ cd unplug
 open build/Unplug.app
 ```
 
-Run `./test.sh` to test the menu and display manager with simulated displays. The tests make no changes to your monitors.
+Run `./test.sh` to test the menu with simulated displays and login items. The tests leave your monitors and login preferences unchanged.
 
 The app icon is generated from code. To regenerate it after a change:
 

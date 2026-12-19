@@ -2,6 +2,15 @@
 "Display %u" = "Ekran %u";
 "%@ (Off)" = "%@ (Kapalı)";
 "Quit" = "Çıkış";
+"Launch at Login" = "Oturum Açıldığında Başlat";
+"Launch at Login (Approval Required)…" = "Oturum Açıldığında Başlat (Onay Gerekli)…";
+"Launch at Login (Unavailable)" = "Oturum Açıldığında Başlat (Kullanılamıyor)";
+"Launch at Login needs your approval" = "Oturum açıldığında başlatmak için onayınız gerekiyor";
+"To launch Unplug when you log in, allow it in Login Items in System Settings." = "Oturum açtığınızda Unplug’ın başlaması için Sistem Ayarları’ndaki Oturum Açma Öğeleri bölümünde Unplug’a izin verin.";
+"Couldn't change Launch at Login" = "Oturum açıldığında başlatma ayarı değiştirilemedi";
+"Check Unplug in Login Items in System Settings." = "Sistem Ayarları’ndaki Oturum Açma Öğeleri bölümünde Unplug’ı kontrol edin.";
+"Open Login Items" = "Oturum Açma Öğelerini Aç";
+"Cancel" = "İptal";
 "The last active display can't be turned off" = "Son açık ekran kapatılamaz";
 "About" = "Hakkında";
 "Turn displays on and off from the menu bar." = "Monitörleri menü çubuğundan açıp kapatın.";
