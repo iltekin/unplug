@@ -5,3 +5,7 @@
 "About" = "Hakkında";
 "Turn displays on and off from the menu bar." = "Monitörleri menü çubuğundan açıp kapatın.";
 "No external displays" = "Harici monitör yok";
+"Can't verify displays. Reopen the menu." = "Ekranlar doğrulanamadı. Menüyü yeniden açın.";
+"Displays changed. Reopen the menu." = "Ekranlar değişti. Menüyü yeniden açın.";
+"The built-in display can't be turned off" = "Dahili ekran kapatılamaz";
+"Couldn't switch the display. Try again." = "Ekran durumu değiştirilemedi. Tekrar deneyin.";

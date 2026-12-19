@@ -22,19 +22,98 @@ struct Display {
     let name: String
     let active: Bool
     let builtin: Bool
+    let vendor: UInt32
+    let model: UInt32
+    let serial: UInt32
+}
+
+struct AttachedHardware {
+    let vendor: UInt32
+    let product: UInt32?
+    var name: String? = nil
+
+    func matches(vendor: UInt32, model: UInt32) -> Bool {
+        self.vendor == vendor && (product == nil || product == model)
+    }
+
+    // Menüde ad bulmak için üretici yeterli olabilir. Kapatmadan önce modeli de doğrula.
+    func confirms(_ display: Display) -> Bool {
+        vendor == display.vendor && product == display.model
+    }
+}
+
+enum DisplayChangeError: LocalizedError {
+    case unavailable, changed, builtin, lastDisplay, configuration
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable:
+            return NSLocalizedString("Can't verify displays. Reopen the menu.", comment: "Display enumeration failed")
+        case .changed:
+            return NSLocalizedString("Displays changed. Reopen the menu.", comment: "Stale display switch")
+        case .builtin:
+            return NSLocalizedString("The built-in display can't be turned off", comment: "Built-in protection")
+        case .lastDisplay:
+            return NSLocalizedString("The last active display can't be turned off", comment: "Locked switch tooltip")
+        case .configuration:
+            return NSLocalizedString("Couldn't switch the display. Try again.", comment: "Configuration failed")
+        }
+    }
+}
+
+struct DisplaySnapshot {
+    let displays: [Display]
+    let activeIDs: Set<CGDirectDisplayID>
+    let hardware: [AttachedHardware]
+    let lidClosed: Bool?
+
+    func disableRefusal(for target: Display) -> DisplayChangeError? {
+        guard !target.builtin else { return .builtin }
+        guard target.active, activeIDs.contains(target.id), target.vendor != 0,
+              let connection = hardware.firstIndex(where: { $0.confirms(target) }) else { return .changed }
+
+        let hasAlternative = displays.contains { other in
+            guard other.id != target.id, other.active, activeIDs.contains(other.id),
+                  other.vendor != 0 else { return false }
+            if other.builtin { return lidClosed == false }
+            // Aynı model iki monitör için tek bir kablo bağlantısını iki kez sayma.
+            return hardware.indices.contains { $0 != connection && hardware[$0].confirms(other) }
+        }
+        return hasAlternative ? nil : .lastDisplay
+    }
 }
 
 final class DisplayManager {
-    private let defaults = UserDefaults.standard
-    private let namesKey = "displayNames"          // [String(id): name]
+    private let readSnapshot: () -> DisplaySnapshot?
+    private let configure: (CGDirectDisplayID, Bool) -> Bool
 
-    /// Kapalı ekranın adı sistemden okunamadığı için açıkken görülen adlar saklanır.
-    private var knownNames: [String: String] {
-        get { defaults.dictionary(forKey: namesKey) as? [String: String] ?? [:] }
-        set { defaults.set(newValue, forKey: namesKey) }
+    init(readSnapshot: @escaping () -> DisplaySnapshot? = DisplayManager.systemSnapshot,
+         configure: @escaping (CGDirectDisplayID, Bool) -> Bool = DisplayManager.configureDisplay) {
+        self.readSnapshot = readSnapshot
+        self.configure = configure
     }
 
-    func displays() -> [Display] {
+    func snapshot() -> DisplaySnapshot? { readSnapshot() }
+
+    func setEnabled(_ display: Display, _ enabled: Bool) throws {
+        guard let state = readSnapshot() else { throw DisplayChangeError.unavailable }
+        guard let current = state.displays.first(where: { $0.id == display.id }),
+              current.vendor == display.vendor, current.model == display.model,
+              current.serial == display.serial, current.builtin == display.builtin,
+              current.active == display.active, current.active != enabled else { throw DisplayChangeError.changed }
+        if !enabled, let refusal = state.disableRefusal(for: current) { throw refusal }
+        guard configure(current.id, enabled) else { throw DisplayChangeError.configuration }
+    }
+
+    private static let namesKey = "displayNames"          // [String(id): name]
+
+    /// Kapalı ekranın adı sistemden okunamadığı için açıkken görülen adlar saklanır.
+    private static var knownNames: [String: String] {
+        get { UserDefaults.standard.dictionary(forKey: namesKey) as? [String: String] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: namesKey) }
+    }
+
+    private static func systemSnapshot() -> DisplaySnapshot? {
         var names = knownNames
         for screen in NSScreen.screens {
             if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
@@ -43,58 +122,58 @@ final class DisplayManager {
         }
         knownNames = names
 
-        var ids = Set(onlineDisplayIDs()).union(allDisplayIDs())
+        guard let online = displayIDs(CGGetOnlineDisplayList), let all = allDisplayIDs(),
+              let hardware = attachedHardware(), let active = displayIDs(CGGetActiveDisplayList) else { return nil }
+        let ids = Set(online).union(all)
 
         // Kapalı ekran fişi çekilince de sistem listesinde kalır; kabloyla bağlı olmayanları gösterme.
-        let hardware = attachedHardware()
-        ids = ids.filter { id in
-            CGDisplayIsActive(id) != 0 || CGDisplayIsBuiltin(id) != 0 || hardware.contains { $0.matches(id) }
-        }
-
-        return ids.map { id in
+        let displays = ids.compactMap { id -> Display? in
             // Açık/kapalı durumu her zaman sistemden: macOS ekranı kendisi de geri açabilir
             // (örneğin fişi çekilip yeniden takılınca).
             let active = CGDisplayIsActive(id) != 0
-            let name = names[String(id)] ?? hardware.first(where: { $0.matches(id) })?.name ?? String(format: NSLocalizedString("Display %u", comment: "Fallback display name"), id)
-            return Display(id: id, name: name, active: active, builtin: CGDisplayIsBuiltin(id) != 0)
+            let builtin = CGDisplayIsBuiltin(id) != 0
+            let vendor = CGDisplayVendorNumber(id)
+            let model = CGDisplayModelNumber(id)
+            let attached = hardware.first { $0.matches(vendor: vendor, model: model) }
+            guard active || builtin || attached != nil else { return nil }
+            let name = names[String(id)] ?? attached?.name ?? String(format: NSLocalizedString("Display %u", comment: "Fallback display name"), id)
+            return Display(id: id, name: name, active: active, builtin: builtin,
+                           vendor: vendor, model: model, serial: CGDisplaySerialNumber(id))
         }
         .sorted { ($0.builtin ? 0 : 1, $0.name) < ($1.builtin ? 0 : 1, $1.name) }
+        return DisplaySnapshot(displays: displays, activeIDs: Set(active).intersection(online),
+                               hardware: hardware, lidClosed: isLidClosed())
     }
 
-    private func onlineDisplayIDs() -> [CGDirectDisplayID] {
+    private static func displayIDs(
+        _ list: (UInt32, UnsafeMutablePointer<CGDirectDisplayID>?, UnsafeMutablePointer<UInt32>?) -> CGError
+    ) -> [CGDirectDisplayID]? {
         var count: UInt32 = 0
-        CGGetOnlineDisplayList(0, nil, &count)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetOnlineDisplayList(count, &ids, &count)
+        guard list(0, nil, &count) == .success, count < UInt32.max else { return nil }
+        // İki çağrı arasında liste büyürse kesilmiş sonucu da fark edebilmek için fazladan bir yer ayır.
+        let capacity = count + 1
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(capacity))
+        guard list(capacity, &ids, &count) == .success, count == capacity - 1 else { return nil }
         return Array(ids.prefix(Int(count)))
     }
 
     /// Kapalılar dahil tüm ekranlar; üretici kimliği olmayan boş yer tutucular atlanır.
-    private func allDisplayIDs() -> [CGDirectDisplayID] {
+    private static func allDisplayIDs() -> [CGDirectDisplayID]? {
         var ids = [CGDirectDisplayID](repeating: 0, count: 32)
         var count: UInt32 = 0
-        guard CGSGetDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+        guard CGSGetDisplayList(UInt32(ids.count), &ids, &count) == .success, count < ids.count else { return nil }
         return ids.prefix(Int(count)).filter { CGDisplayVendorNumber($0) != 0 }
-    }
-
-    private struct AttachedHardware {
-        let vendor: UInt32
-        let product: UInt32?
-        var name: String? = nil
-
-        func matches(_ id: CGDirectDisplayID) -> Bool {
-            vendor == CGDisplayVendorNumber(id) && (product == nil || product == CGDisplayModelNumber(id))
-        }
     }
 
     /// Kabloyla bağlı ekranların üretici/model kimlikleri. Apple Silicon'da her ekran çıkışının
     /// bir framebuffer'ı vardır ve yalnızca bağlı bir ekran varken "DisplayAttributes" taşır;
     /// Intel Mac'lerde bağlı her ekran için bir IODisplayConnect bulunur.
-    private func attachedHardware() -> [AttachedHardware] {
+    private static func attachedHardware() -> [AttachedHardware]? {
         var result: [AttachedHardware] = []
         for serviceClass in ["IOMobileFramebuffer", "IODisplayConnect"] {
+            var connections: [AttachedHardware] = []
             var iterator: io_iterator_t = 0
-            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(serviceClass), &iterator) == KERN_SUCCESS else { continue }
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(serviceClass), &iterator) == KERN_SUCCESS else { return nil }
             defer { IOObjectRelease(iterator) }
             while case let service = IOIteratorNext(iterator), service != 0 {
                 defer { IOObjectRelease(service) }
@@ -102,13 +181,18 @@ final class DisplayManager {
                     .takeRetainedValue() as? [String: Any],
                    let product = attributes["ProductAttributes"] as? [String: Any],
                    let vendor = (product["LegacyManufacturerID"] as? NSNumber)?.uint32Value {
-                    result.append(AttachedHardware(vendor: vendor, product: (product["ProductID"] as? NSNumber)?.uint32Value,
-                                                   name: product["ProductName"] as? String))
+                    connections.append(AttachedHardware(vendor: vendor, product: (product["ProductID"] as? NSNumber)?.uint32Value,
+                                                        name: product["ProductName"] as? String))
                 } else if serviceClass == "IODisplayConnect",
                           let info = IODisplayCreateInfoDictionary(service, 0)?.takeRetainedValue() as? [String: Any],
                           let vendor = (info[kDisplayVendorID] as? NSNumber)?.uint32Value {
-                    result.append(AttachedHardware(vendor: vendor, product: (info[kDisplayProductID] as? NSNumber)?.uint32Value))
+                    connections.append(AttachedHardware(vendor: vendor, product: (info[kDisplayProductID] as? NSNumber)?.uint32Value))
                 }
+            }
+            guard IOIteratorIsValid(iterator) != 0 else { return nil }
+            // Aynı fiziksel ekranı iki farklı servis sınıfından sayma.
+            result += connections.filter { device in
+                !result.contains { $0.vendor == device.vendor && $0.product == device.product }
             }
         }
         return result
@@ -119,16 +203,14 @@ final class DisplayManager {
     /// Gerçekten görüntü veren ekran sayısı. Sistemin ekran listesi fişi çekilen ekranı bir süre
     /// açık göstermeye devam edebildiği için harici ekranlar ancak kablosu da bağlıysa sayılır.
     /// Üreticisi olmayan 1x1'lik sahte ekran da sayılmaz.
-    private func activeDisplayCount() -> Int {
-        var count: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &count)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetActiveDisplayList(count, &ids, &count)
-        let active = ids.prefix(Int(count))
-        let hardware = attachedHardware()
+    private func activeDisplayCount() -> Int? {
+        guard let active = Self.displayIDs(CGGetActiveDisplayList),
+              let hardware = Self.attachedHardware() else { return nil }
         let real = active.filter { id in
-            CGDisplayVendorNumber(id) != 0
-                && (CGDisplayIsBuiltin(id) != 0 || hardware.contains { $0.matches(id) })
+            let vendor = CGDisplayVendorNumber(id)
+            return vendor != 0 && (CGDisplayIsBuiltin(id) != 0 || hardware.contains {
+                $0.matches(vendor: vendor, model: CGDisplayModelNumber(id))
+            })
         }
 
         let state = "active=\(Array(active)) real=\(real) attached=\(hardware.map { "\($0.vendor)/\($0.product.map(String.init) ?? "-")" })"
@@ -139,11 +221,13 @@ final class DisplayManager {
         return real.count
     }
 
+    private let defaults = UserDefaults.standard
     private let builtinKey = "builtinDisplayID"
 
     /// Hiç ekran kalmayınca macOS dahili ekranı listelerden düşürebiliyor; kimliğini önceden sakla.
     private func rememberBuiltinDisplay() {
-        if let id = (onlineDisplayIDs() + allDisplayIDs()).first(where: { CGDisplayIsBuiltin($0) != 0 }) {
+        let ids = (Self.displayIDs(CGGetOnlineDisplayList) ?? []) + (Self.allDisplayIDs() ?? [])
+        if let id = ids.first(where: { CGDisplayIsBuiltin($0) != 0 }) {
             defaults.set(Int(id), forKey: builtinKey)
         }
     }
@@ -158,44 +242,37 @@ final class DisplayManager {
 
         if let builtin = defaults.object(forKey: builtinKey) as? Int {
             let id = CGDirectDisplayID(builtin)
-            log.notice("No active display left, turning on built-in display \(id): \(self.setEnabled(id, true) ? "ok" : "failed", privacy: .public)")
+            log.notice("No active display left, turning on built-in display \(id): \(self.configure(id, true) ? "ok" : "failed", privacy: .public)")
             return
         }
 
         var ids = [CGDirectDisplayID](repeating: 0, count: 32)
         var count: UInt32 = 0
-        _ = CGSGetDisplayList(UInt32(ids.count), &ids, &count)
+        guard CGSGetDisplayList(UInt32(ids.count), &ids, &count) == .success else { return }
         let candidates = ids.prefix(Int(count)).filter { CGDisplayIsActive($0) == 0 }
         log.notice("No active display left and built-in unknown, turning on \(Array(candidates), privacy: .public)")
-        for id in candidates { setEnabled(id, true) }
+        for id in candidates { _ = configure(id, true) }
     }
 
     /// Dahili ekran artık menüden kapatılamıyor; eski bir sürümle kapatılmış kaldıysa geri aç.
     /// Kapak kapalıyken dahili ekran zaten kapalıdır, o zaman dokunma.
     func turnOnBuiltinDisplayIfLidOpen() {
         rememberBuiltinDisplay()
-        guard !isLidClosed(), let builtin = defaults.object(forKey: builtinKey) as? Int else { return }
+        guard Self.isLidClosed() == false, let builtin = defaults.object(forKey: builtinKey) as? Int else { return }
         let id = CGDirectDisplayID(builtin)
         guard CGDisplayIsActive(id) == 0 else { return }
-        log.notice("Built-in display \(id) was off, turning it on: \(self.setEnabled(id, true) ? "ok" : "failed", privacy: .public)")
+        log.notice("Built-in display \(id) was off, turning it on: \(self.configure(id, true) ? "ok" : "failed", privacy: .public)")
     }
 
-    private func isLidClosed() -> Bool {
+    private static func isLidClosed() -> Bool? {
         let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
-        guard rootDomain != 0 else { return false }
+        guard rootDomain != 0 else { return nil }
         defer { IOObjectRelease(rootDomain) }
-        let state = IORegistryEntryCreateCFProperty(rootDomain, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+        return IORegistryEntryCreateCFProperty(rootDomain, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
             .takeRetainedValue() as? Bool
-        return state ?? false
     }
 
-    @discardableResult
-    func setEnabled(_ display: Display, _ enabled: Bool) -> Bool {
-        setEnabled(display.id, enabled)
-    }
-
-    @discardableResult
-    func setEnabled(_ id: CGDirectDisplayID, _ enabled: Bool) -> Bool {
+    private static func configureDisplay(_ id: CGDirectDisplayID, _ enabled: Bool) -> Bool {
         var config: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
         guard CGSConfigureDisplayEnabled(config, id, enabled) == .success else {
@@ -249,13 +326,13 @@ final class ToggleSwitch: NSControl {
 
 /// Menüde tek bir monitör satırı: solda ad, sağda açma/kapama anahtarı.
 final class DisplayRowView: NSView {
-    let displayID: CGDirectDisplayID
+    let display: Display
     let toggle = ToggleSwitch()
     private let label: NSTextField
     var onChange: ((DisplayRowView) -> Void)?
 
     init(display: Display) {
-        displayID = display.id
+        self.display = display
         label = NSTextField(labelWithString: display.name)
         super.init(frame: NSRect(x: 0, y: 0, width: 260, height: 32))
 
@@ -290,11 +367,14 @@ final class DisplayRowView: NSView {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let manager = DisplayManager()
+    private let manager: DisplayManager
     private var statusItem: NSStatusItem!
-    private var rows: [DisplayRowView] = []
     private var appNapBlocker: NSObjectProtocol?
-    private var builtinActive = false
+
+    init(manager: DisplayManager = DisplayManager()) {
+        self.manager = manager
+        super.init()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -354,31 +434,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        // Dahili ekran kapatılamaz: kapalıyken harici ekranın fişi çekilirse kullanıcı ekransız kalır.
-        let all = manager.displays()
-        builtinActive = all.contains { $0.builtin && $0.active }
-        let displays = all.filter { !$0.builtin }
+        populateMenu(menu)
+    }
 
-        let header = NSMenuItem(title: NSLocalizedString("Displays", comment: "Menu header"), action: nil, keyEquivalent: "")
+    private func populateMenu(_ menu: NSMenu, error: Error? = nil) {
+        menu.removeAllItems()
+        let state = manager.snapshot()
+        let title = error?.localizedDescription ?? (state == nil ? DisplayChangeError.unavailable.localizedDescription
+            : NSLocalizedString("Displays", comment: "Menu header"))
+        let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
-        if displays.isEmpty {
-            let empty = NSMenuItem(title: NSLocalizedString("No external displays", comment: "Empty menu state"), action: nil, keyEquivalent: "")
+        // Dahili ekran menüden kapatılamaz.
+        let displays = state?.displays.filter { !$0.builtin } ?? []
+        if state != nil && displays.isEmpty {
+            let text = NSLocalizedString("No external displays", comment: "Empty menu state")
+            let empty = NSMenuItem(title: text, action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         }
 
-        rows = displays.map { display in
+        for display in displays {
             let row = DisplayRowView(display: display)
-            row.onChange = { [weak self] row in self?.switchChanged(row) }
+            if display.active, let refusal = state?.disableRefusal(for: display) {
+                row.toggle.isEnabled = false
+                row.toolTip = refusal.localizedDescription
+            }
+            row.onChange = { [weak self, weak menu] row in
+                guard let menu else { return }
+                self?.switchChanged(row, in: menu)
+            }
             let item = NSMenuItem()
             item.view = row
             menu.addItem(item)
-            return row
         }
-        updateSwitchAvailability()
 
         menu.addItem(.separator())
         let about = NSMenuItem(title: NSLocalizedString("About", comment: "About menu item"), action: #selector(showAbout), keyEquivalent: "")
@@ -388,35 +478,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: NSLocalizedString("Quit", comment: "Quit menu item"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
-    private func switchChanged(_ row: DisplayRowView) {
-        let enable = row.toggle.state == .on
-        // Ekran düzeni değişince menü çubuğu yer değiştirir ama açık menü eski yerinde kalır;
-        // bu yüzden değişiklikten önce menüyü kapat.
-        statusItem.menu?.cancelTracking()
-        guard let display = manager.displays().first(where: { $0.id == row.displayID }),
-              manager.setEnabled(display, enable) else {
-            row.toggle.state = enable ? .off : .on
-            NSSound.beep()
-            return
-        }
-        updateSwitchAvailability()
-    }
-
-    /// Son açık ekranı kapatmak kullanıcıyı ekransız bırakır; onun anahtarını kilitle.
-    /// Sistem ekran durumunu gecikmeli güncellediği için anahtarların kendi durumuna bakılır.
-    private func updateSwitchAvailability() {
-        // Kapak kapalıyken dahili ekran açık sayılmaz; o zaman son harici ekran kilitlenir.
-        let onCount = rows.filter { $0.toggle.state == .on }.count + (builtinActive ? 1 : 0)
-        for row in rows {
-            row.toggle.isEnabled = !(onCount <= 1 && row.toggle.state == .on)
-            row.toolTip = row.toggle.isEnabled ? nil
-                : NSLocalizedString("The last active display can't be turned off", comment: "Locked switch tooltip")
+    private func switchChanged(_ row: DisplayRowView, in menu: NSMenu) {
+        do {
+            try manager.setEnabled(row.display, row.toggle.state == .on)
+            menu.cancelTracking()
+        } catch {
+            row.toggle.state = row.display.active ? .on : .off
+            populateMenu(menu, error: error)
         }
     }
 }
 
+#if TESTING
+MainActor.assumeIsolated { runDisplayTests() }
+#else
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
+#endif

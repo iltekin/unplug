@@ -77,6 +77,8 @@ cd unplug
 open build/Unplug.app
 ```
 
+Run `./test.sh` to test the menu and display manager with simulated displays. The tests make no changes to your monitors.
+
 The app icon is generated from code. To regenerate it after a change:
 
 ```bash
