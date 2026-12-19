@@ -1,5 +1,6 @@
 "Displays" = "Monitörler";
 "Display %u" = "Ekran %u";
+"%@ (Off)" = "%@ (Kapalı)";
 "Quit" = "Çıkış";
 "The last active display can't be turned off" = "Son açık ekran kapatılamaz";
 "About" = "Hakkında";

@@ -56,6 +56,28 @@ private func snapshot(_ displays: [Display], lidClosed: Bool? = true,
 }
 
 @MainActor
+private extension NSMenu {
+    var displayItems: [NSMenuItem] { items.filter { $0.representedObject is Display } }
+
+    func activate(_ item: NSMenuItem, line: UInt = #line) {
+        precondition(item.isEnabled && item.menu === self, "Invalid menu action at line \(line)")
+        performActionForItem(at: index(of: item))
+    }
+}
+
+@MainActor
+private extension NSMenuItem {
+    var display: Display { representedObject as! Display }
+
+    var visibleReason: String? {
+        if #available(macOS 14.4, *) { return subtitle }
+        guard let menu, let next = menu.item(at: menu.index(of: self) + 1),
+              next.indentationLevel == 1, !next.isEnabled else { return nil }
+        return next.title
+    }
+}
+
+@MainActor
 func runDisplayTests() async {
     let a = display(1)
     let b = display(2)
@@ -105,28 +127,24 @@ func runDisplayTests() async {
     _ = NSApplication.shared
     let delegate = AppDelegate(manager: manager)
     let menu = NSMenu()
-    func rows() -> [DisplayRowView] {
-        menu.items.compactMap { $0.view as? DisplayRowView }
-    }
     func staleClick(_ state: DisplaySnapshot?, expected: DisplayChangeError,
                     initial: DisplaySnapshot = snapshot([a, b])) {
         fake.state = initial
         delegate.menuNeedsUpdate(menu)
-        let row = rows()[0]
-        precondition(row.toggle.isEnabled && row.toggle.state == .on)
+        let row = menu.displayItems[0]
+        precondition(row.isEnabled && row.state == .on)
         fake.state = state
-        row.toggle.state = .off
-        precondition(row.toggle.sendAction(row.toggle.action, to: row.toggle.target))
-        precondition(row.toggle.state == .on)
+        menu.activate(row)
+        precondition(row.state == .on)
         precondition(fake.requests.isEmpty)
         precondition(menu.items.first?.title == expected.localizedDescription)
     }
 
     staleClick(snapshot([a]), expected: .lastDisplay)
-    precondition(rows().count == 1 && !rows()[0].toggle.isEnabled)
-    precondition(rows()[0].toolTip == DisplayChangeError.lastDisplay.localizedDescription)
+    precondition(menu.displayItems.count == 1 && !menu.displayItems[0].isEnabled)
+    precondition(menu.displayItems[0].visibleReason == DisplayChangeError.lastDisplay.localizedDescription)
     staleClick(nil, expected: .unavailable)
-    precondition(rows().isEmpty)
+    precondition(menu.displayItems.isEmpty)
     staleClick(snapshot([display(1, serial: 2), b]), expected: .changed)
     staleClick(snapshot([b]), expected: .changed)
     staleClick(snapshot([a, builtin]), expected: .lastDisplay, initial: snapshot([a, builtin], lidClosed: false))
@@ -135,12 +153,12 @@ func runDisplayTests() async {
     let sleeping = display(1, active: false, online: true, asleep: true)
     let secondary = display(1, active: false, online: true, mirrorSource: b.id)
     staleClick(snapshot([sleeping, b]), expected: .asleep)
-    precondition(rows()[0].toggle.state == .on && !rows()[0].toggle.isEnabled)
-    precondition(rows()[0].toolTip == DisplayChangeError.asleep.localizedDescription)
+    precondition(menu.displayItems[0].state == .on && !menu.displayItems[0].isEnabled)
+    precondition(menu.displayItems[0].visibleReason == DisplayChangeError.asleep.localizedDescription)
     staleClick(snapshot([secondary, b]), expected: .mirrored)
-    precondition(rows().count == 2 && rows().allSatisfy { $0.toggle.state == .on && !$0.toggle.isEnabled })
-    precondition(rows()[0].toolTip == DisplayChangeError.mirrored.localizedDescription)
-    precondition(rows()[1].toolTip == DisplayChangeError.lastDisplay.localizedDescription)
+    precondition(menu.displayItems.count == 2 && menu.displayItems.allSatisfy { $0.state == .on && !$0.isEnabled })
+    precondition(menu.displayItems[0].visibleReason == DisplayChangeError.mirrored.localizedDescription)
+    precondition(menu.displayItems[1].visibleReason == DisplayChangeError.lastDisplay.localizedDescription)
     expectRefusal(.lastDisplay, snapshot([secondary, b]), target: b)
     expectRefusal(.changed, snapshot([secondary, b]), target: off, enabled: true)
     expectRefusal(.changed, snapshot([sleeping, b]), target: off, enabled: true)
@@ -150,7 +168,7 @@ func runDisplayTests() async {
     expectRefusal(.unavailable, snapshot([off, b], attached: [b]), target: off, enabled: true)
     fake.state = snapshot([a, b])
     delegate.menuNeedsUpdate(menu)
-    precondition(rows().allSatisfy { $0.toggle.state == .on && $0.toggle.isEnabled })
+    precondition(menu.displayItems.allSatisfy { $0.state == .on && $0.isEnabled })
     print("Sleep, wake and mirror menu states passed")
 
     for state in [snapshot([a, builtin], lidClosed: false), snapshot([a, b]), snapshot([a, identical])] {
@@ -161,14 +179,14 @@ func runDisplayTests() async {
     }
     fake.state = snapshot([off, builtin])
     delegate.menuNeedsUpdate(menu)
-    precondition(rows().count == 1)
-    let row = rows()[0]
-    precondition(row.toggle.isEnabled && row.toggle.state == .off)
-    row.toggle.state = .on
-    precondition(row.toggle.sendAction(row.toggle.action, to: row.toggle.target))
+    precondition(menu.displayItems.count == 1)
+    let row = menu.displayItems[0]
+    precondition(row.isEnabled && row.state == .off)
+    menu.activate(row)
     precondition(fake.requests == [Request(id: a.id, enabled: true)])
     print("Allowed disconnects and re-enabling passed")
 
+    testNativeMenu()
     await testIdenticalDisplays()
     await testMenuRefresh()
     await testVerification()
@@ -181,21 +199,76 @@ func runDisplayTests() async {
 }
 
 @MainActor
+private func testNativeMenu() {
+    let fake = FakeDisplays()
+    let delegate = AppDelegate(manager: fake.manager)
+    let menu = NSMenu()
+    let longName = "Çalışma Odası – Geniş Renk Gamlı Ultra Yüksek Çözünürlüklü Ekran"
+    let active = display(1, name: longName)
+    let off = display(2, active: false, name: "Projektör")
+    let lockedReason = DisplayChangeError.lastDisplay.localizedDescription
+
+    fake.state = snapshot([active, off])
+    delegate.menuNeedsUpdate(menu)
+    menu.update()
+    precondition(!menu.autoenablesItems && menu.displayItems.count == 2)
+    let locked = menu.displayItems.first { $0.display.id == active.id }!
+    let available = menu.displayItems.first { $0.display.id == off.id }!
+    for item in [locked, available] {
+        precondition(item.view == nil && item.action != nil && item.target === delegate)
+        precondition(item.accessibilityRole() == .menuItem)
+        precondition(item.accessibilityTitle()?.contains(item.display.name) == true)
+        precondition(item.isAccessibilityEnabled() == item.isEnabled)
+        precondition(item.accessibilityLabel()?.contains(item.title) == true)
+    }
+    precondition(locked.title == longName && locked.state == .on && !locked.isEnabled)
+    precondition(locked.visibleReason == lockedReason)
+    precondition(locked.accessibilityLabel()?.contains(lockedReason) == true)
+    precondition(available.state == .off && available.isEnabled && available.visibleReason == nil)
+    let offTitle = String(format: NSLocalizedString("%@ (Off)", comment: ""), off.name)
+    precondition(available.title == offTitle && available.accessibilityTitle() == offTitle)
+    // Even direct target/action dispatch must respect a disabled item.
+    let reads = fake.reads
+    precondition(NSApp.sendAction(locked.action!, to: locked.target, from: locked))
+    precondition(fake.reads == reads && fake.requests.isEmpty)
+
+    fake.failures = [off.id]
+    menu.activate(available)
+    precondition(fake.requests == [Request(id: off.id, enabled: true)])
+    precondition(menu.displayItems.first { $0.display.id == off.id }?.state == .off)
+    // Reopening shows the failure alongside a fresh reading, even if macOS changed the state.
+    fake.state = snapshot([active, display(off.id, name: off.name)])
+    delegate.menuNeedsUpdate(menu)
+    menu.update()
+    delegate.menuWillOpen(menu)
+    precondition(menu.items.first?.title == DisplayChangeError.configuration.localizedDescription)
+    precondition(menu.displayItems.allSatisfy { $0.isEnabled && $0.state == .on })
+    let restored = menu.displayItems.first { $0.display.id == off.id }!
+    precondition(restored.accessibilityLabel() != available.accessibilityLabel())
+    delegate.menuDidClose(menu)
+
+    fake.state = snapshot([display(3, builtin: true)], lidClosed: false)
+    delegate.menuNeedsUpdate(menu)
+    menu.update()
+    precondition(menu.displayItems.isEmpty)
+    precondition(menu.items.first?.title == NSLocalizedString("Displays", comment: ""))
+    let empty = menu.items[1]
+    precondition(empty.title == NSLocalizedString("No external displays", comment: ""))
+    precondition(!empty.isEnabled && empty.action == nil && empty.view == nil)
+    precondition(menu.items.suffix(2).allSatisfy { $0.isEnabled && $0.action != nil })
+    print("Native menu accessibility, disabled actions, failures and empty state passed")
+}
+
+@MainActor
 private func testIdenticalDisplays() async {
     let fake = FakeDisplays()
     let delegate = AppDelegate(manager: fake.manager)
     let menu = NSMenu()
 
-    func rows(_ state: DisplaySnapshot) -> [DisplayRowView] {
+    func rows(_ state: DisplaySnapshot) -> [NSMenuItem] {
         fake.state = state
         delegate.menuNeedsUpdate(menu)
-        return menu.items.compactMap { $0.view as? DisplayRowView }
-    }
-
-    func click(_ row: DisplayRowView) {
-        precondition(row.toggle.isEnabled)
-        row.toggle.state = row.toggle.state == .on ? .off : .on
-        precondition(row.toggle.sendAction(row.toggle.action, to: row.toggle.target))
+        return menu.displayItems
     }
 
     let left = display(10, model: 42, serial: 101, name: "Twin")
@@ -205,30 +278,30 @@ private func testIdenticalDisplays() async {
         let both = snapshot(pair, attached: [kept, removed])
         let connected = rows(both)
         precondition(connected.map(\.display.id) == [left.id, right.id])
-        precondition(connected.map(\.display.name) == ["1 · Twin", "2 · Twin"])
-        precondition(connected.allSatisfy { $0.toggle.isEnabled && $0.toggle.state == .on })
-        click(connected.first { $0.display.id == removed.id }!)
+        precondition(connected.map(\.title) == ["1 · Twin", "2 · Twin"])
+        precondition(connected.allSatisfy { $0.isEnabled && $0.state == .on })
+        menu.activate(connected.first { $0.display.id == removed.id }!)
         precondition(fake.requests == [Request(id: removed.id, enabled: false)])
         fake.requests.removeAll()
 
         let off = display(removed.id, active: false, model: 42, serial: removed.serial, name: "Twin")
         let oneOff = rows(snapshot([kept, off]))
-        precondition(oneOff.count == 2 && !oneOff.first { $0.display.id == kept.id }!.toggle.isEnabled)
-        click(oneOff.first { $0.display.id == off.id }!)
+        precondition(oneOff.count == 2 && !oneOff.first { $0.display.id == kept.id }!.isEnabled)
+        menu.activate(oneOff.first { $0.display.id == off.id }!)
         precondition(fake.requests == [Request(id: off.id, enabled: true)])
         fake.requests.removeAll()
 
-        // Both IDs remain active after pulling a cable. Neither stale switch may act.
+        // Both IDs remain active after pulling a cable. Neither stale item may act.
         let unplugged = snapshot(pair, attached: [kept])
         for target in pair {
             let stale = rows(both).first { $0.display.id == target.id }!
             fake.state = unplugged
-            click(stale)
-            precondition(fake.requests.isEmpty && stale.toggle.state == .on)
+            menu.activate(stale)
+            precondition(fake.requests.isEmpty && stale.state == .on)
         }
         let survivor = rows(unplugged)
         precondition(survivor.count == 1 && survivor[0].display.id == kept.id)
-        precondition(survivor[0].display.name == "Twin" && !survivor[0].toggle.isEnabled)
+        precondition(survivor[0].title == "Twin" && !survivor[0].isEnabled)
         precondition(unplugged.hasUsableDisplay && unplugged.changeRefusal(for: kept) == .lastDisplay)
         precondition(rows(snapshot([off, kept], attached: [kept])).map(\.display.id) == [kept.id])
 
@@ -247,14 +320,14 @@ private func testIdenticalDisplays() async {
         precondition(overlap.menuDisplays.map(\.id) == [kept.id])
         precondition(overlap.changeRefusal(for: kept) == .lastDisplay)
         let reconnected = rows(snapshot([new, kept]))
-        precondition(reconnected.map(\.display.name) == connected.map(\.display.name))
+        precondition(reconnected.map(\.title) == connected.map(\.title))
         precondition(reconnected.map(\.display.id) == connected.map { $0.display.id == removed.id ? new.id : kept.id })
-        precondition(reconnected.allSatisfy { $0.toggle.isEnabled })
-        click(reconnected.first { $0.display.id == new.id }!)
+        precondition(reconnected.allSatisfy { $0.isEnabled })
+        menu.activate(reconnected.first { $0.display.id == new.id }!)
         precondition(fake.requests == [Request(id: new.id, enabled: false)])
         fake.requests.removeAll()
     }
-    print("Identical display switches, stale IDs, reconnection and recovery passed")
+    print("Identical display actions, stale IDs, reconnection and recovery passed")
     testAmbiguousConnections()
 }
 
@@ -315,8 +388,8 @@ private func testMenuRefresh() async {
     delegate.menuNeedsUpdate(menu)
     fake.state = snapshot([display(1, active: false, online: true, asleep: true)])
     pending.removeFirst().perform()
-    let sleeping = menu.items.compactMap { $0.view as? DisplayRowView }
-    precondition(sleeping.count == 1 && sleeping[0].toggle.state == .on && !sleeping[0].toggle.isEnabled)
+    let sleeping = menu.displayItems
+    precondition(sleeping.count == 1 && sleeping[0].state == .on && !sleeping[0].isEnabled)
 
     fake.state = snapshot([display(1), display(2)])
     let reads = fake.reads
@@ -325,8 +398,8 @@ private func testMenuRefresh() async {
     pending.removeFirst().perform()
     await delegate.verification?.value
     precondition(fake.reads == reads + 1 && pending.isEmpty)
-    let awake = menu.items.compactMap { $0.view as? DisplayRowView }
-    precondition(awake.count == 2 && awake.allSatisfy { $0.toggle.isEnabled })
+    let awake = menu.displayItems
+    precondition(awake.count == 2 && awake.allSatisfy { $0.isEnabled })
     delegate.menuDidClose(menu)
     fake.expectRecovery([], waits: 0)
     print("Open menu retry and screen wake refresh passed")
@@ -402,9 +475,8 @@ private func testVerification() async {
     fake.state = snapshot([a, b])
     let menu = NSMenu()
     delegate.menuNeedsUpdate(menu)
-    let row = menu.items.compactMap { $0.view as? DisplayRowView }.first!
-    row.toggle.state = .off
-    precondition(row.toggle.sendAction(row.toggle.action, to: row.toggle.target))
+    let row = menu.displayItems.first!
+    menu.activate(row)
     await advance()
     fake.state = snapshot([off, b])
     await advance()

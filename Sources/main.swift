@@ -92,15 +92,15 @@ enum DisplayChangeError: LocalizedError {
         case .unavailable:
             return NSLocalizedString("Can't verify displays. Reopen the menu.", comment: "Display enumeration failed")
         case .changed:
-            return NSLocalizedString("Displays changed. Reopen the menu.", comment: "Stale display switch")
+            return NSLocalizedString("Displays changed. Reopen the menu.", comment: "Stale display action")
         case .asleep:
             return NSLocalizedString("Wake the displays to make changes.", comment: "Display sleep")
         case .mirrored:
-            return NSLocalizedString("This display mirrors another display.", comment: "Mirror switch tooltip")
+            return NSLocalizedString("This display mirrors another display.", comment: "Mirrored display restriction")
         case .builtin:
             return NSLocalizedString("The built-in display can't be turned off", comment: "Built-in protection")
         case .lastDisplay:
-            return NSLocalizedString("The last active display can't be turned off", comment: "Locked switch tooltip")
+            return NSLocalizedString("The last active display can't be turned off", comment: "Last display restriction")
         case .configuration:
             return NSLocalizedString("Couldn't switch the display. Try again.", comment: "Configuration failed")
         }
@@ -410,93 +410,12 @@ final class DisplayManager {
     }
 }
 
-/// Menü pencereleri hiçbir zaman "key" olmadığı için NSSwitch orada hep pasif (gri) çizilir.
-/// Bu yüzden açıkken yeşil görünen kendi anahtarımızı çiziyoruz.
-final class ToggleSwitch: NSControl {
-    var state: NSControl.StateValue = .off { didSet { needsDisplay = true } }
-    override var isEnabled: Bool { didSet { needsDisplay = true } }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: 42, height: 24) }
-    // Menünün buzlu arka planı rengi soldurmasın.
-    override var allowsVibrancy: Bool { false }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let isOn = state == .on
-        let track = bounds.insetBy(dx: 1, dy: 1)
-        let trackPath = NSBezierPath(roundedRect: track, xRadius: track.height / 2, yRadius: track.height / 2)
-        (isOn ? NSColor.systemGreen : NSColor.tertiaryLabelColor).setFill()
-        trackPath.fill()
-
-        let knobSize = track.height - 4
-        let knobX = isOn ? track.maxX - knobSize - 2 : track.minX + 2
-        let knob = NSRect(x: knobX, y: track.minY + 2, width: knobSize, height: knobSize)
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.3)
-        shadow.shadowOffset = NSSize(width: 0, height: -0.5)
-        shadow.shadowBlurRadius = 1.5
-        shadow.set()
-        NSColor.white.setFill()
-        NSBezierPath(ovalIn: knob).fill()
-        NSGraphicsContext.restoreGraphicsState()
-    }
-
-    override func mouseDown(with event: NSEvent) {}
-
-    override func mouseUp(with event: NSEvent) {
-        guard isEnabled, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        state = state == .on ? .off : .on
-        sendAction(action, to: target)
-    }
-}
-
-/// Menüde tek bir monitör satırı: solda ad, sağda açma/kapama anahtarı.
-final class DisplayRowView: NSView {
-    let display: Display
-    let toggle = ToggleSwitch()
-    private let label: NSTextField
-    var onChange: ((DisplayRowView) -> Void)?
-
-    init(display: Display) {
-        self.display = display
-        label = NSTextField(labelWithString: display.name)
-        super.init(frame: NSRect(x: 0, y: 0, width: 260, height: 32))
-
-        let icon = NSImageView(image: NSImage(
-            systemSymbolName: display.builtin ? "laptopcomputer" : "display",
-            accessibilityDescription: nil)!)
-        icon.contentTintColor = .secondaryLabelColor
-        label.lineBreakMode = .byTruncatingTail
-        toggle.state = display.isOn ? .on : .off
-        toggle.target = self
-        toggle.action = #selector(switchChanged)
-
-        for view in [icon, label, toggle] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
-        }
-        NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 18),
-            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: toggle.leadingAnchor, constant: -10),
-            toggle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            toggle.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    @objc private func switchChanged() { onChange?(self) }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let manager: DisplayManager
     private let scheduleRefresh: (DispatchWorkItem) -> Void
     private weak var openMenu: NSMenu?
+    private var pendingMenuError: Error?
     private var statusItem: NSStatusItem!
 
     init(manager: DisplayManager = DisplayManager(),
@@ -627,14 +546,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) { openMenu = menu }
+    func menuWillOpen(_ menu: NSMenu) {
+        openMenu = menu
+        pendingMenuError = nil
+    }
+
     func menuDidClose(_ menu: NSMenu) { openMenu = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        populateMenu(menu, state: manager.snapshot())
+        populateMenu(menu, state: manager.snapshot(), error: pendingMenuError)
     }
 
     private func populateMenu(_ menu: NSMenu, state: DisplaySnapshot?, error: Error? = nil, retry: Bool = true) {
+        // AppKit must not re-enable a protected display just because it has an action.
+        menu.autoenablesItems = false
         menu.removeAllItems()
         let title = error?.localizedDescription ?? (state == nil ? DisplayChangeError.unavailable.localizedDescription
             : NSLocalizedString("Displays", comment: "Menu header"))
@@ -658,18 +583,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         for display in displays {
-            let row = DisplayRowView(display: display)
-            if let refusal = state?.changeRefusal(for: display) {
-                row.toggle.isEnabled = false
-                row.toolTip = refusal.localizedDescription
-            }
-            row.onChange = { [weak self, weak menu] row in
-                guard let menu else { return }
-                self?.switchChanged(row, in: menu)
-            }
-            let item = NSMenuItem()
-            item.view = row
+            // Only checked items have an accessibility mark. Name the off state explicitly.
+            let title = display.isOn ? display.name
+                : String(format: NSLocalizedString("%@ (Off)", comment: "Disconnected display name"), display.name)
+            let item = NSMenuItem(title: title, action: #selector(toggleDisplay(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = display
+            item.state = display.isOn ? .on : .off
             menu.addItem(item)
+
+            if let refusal = state?.changeRefusal(for: display) {
+                let reason = refusal.localizedDescription
+                item.isEnabled = false
+                item.setAccessibilityLabel("\(title). \(reason)")
+                if #available(macOS 14.4, *) {
+                    item.subtitle = reason
+                } else {
+                    let explanation = NSMenuItem(title: reason, action: nil, keyEquivalent: "")
+                    explanation.indentationLevel = 1
+                    explanation.isEnabled = false
+                    menu.addItem(explanation)
+                }
+            }
         }
 
         menu.addItem(.separator())
@@ -680,15 +615,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: NSLocalizedString("Quit", comment: "Quit menu item"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
-    private func switchChanged(_ row: DisplayRowView, in menu: NSMenu) {
+    @objc private func toggleDisplay(_ item: NSMenuItem) {
+        guard item.isEnabled, let menu = item.menu, let display = item.representedObject as? Display else { return }
         do {
-            try manager.setEnabled(row.display, row.toggle.state == .on)
-            toggled = row.display
+            try manager.setEnabled(display, !display.isOn)
+            toggled = display
             scheduleSafetyCheck()
-            menu.cancelTracking()
         } catch {
-            row.toggle.state = row.display.isOn ? .on : .off
+            // Native menu actions close the menu. Keep the error for the next opening too.
+            pendingMenuError = error
             populateMenu(menu, state: manager.snapshot(), error: error)
+            NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested, userInfo: [
+                .announcement: error.localizedDescription, .priority: NSAccessibilityPriorityLevel.high.rawValue
+            ])
         }
     }
 }

@@ -1,5 +1,6 @@
 "Displays" = "Displays";
 "Display %u" = "Display %u";
+"%@ (Off)" = "%@ (Off)";
 "Quit" = "Quit";
 "The last active display can't be turned off" = "The last active display can't be turned off";
 "About" = "About";

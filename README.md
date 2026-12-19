@@ -23,7 +23,7 @@
 
 ---
 
-Unplug does one thing. It lives in your menu bar and gives every connected external display an on/off switch.
+Unplug lists your connected external displays in the menu bar. A checkmark means a display is on.
 
 When you switch a display **off**, macOS stops sending it a signal, exactly as if you had pulled the cable: your windows move to the remaining screens and the monitor goes to "No Signal". Switch it back **on** and it returns where it was.
 
@@ -31,7 +31,7 @@ It's useful when you want to focus on one screen, hand a monitor to someone else
 
 ## Features
 
-- **One switch per external display.** Real disconnect, not a black overlay or a dimmed screen.
+- **One menu item per external display.** Choose a display with the mouse, keyboard or VoiceOver.
 - **Your built-in screen always stays on**, so unplugging a cable can never leave you without a screen.
 - **The last active display can't be turned off**, for example with the lid closed.
 - **Survives restarts gracefully.** Displays you turned off come back after you log out or restart.
@@ -56,11 +56,13 @@ Requires macOS 13 Ventura or later.
 
 ## Usage
 
-Click the two-displays icon in the menu bar and flip the switch next to a display. That's it.
+Open the two-displays menu and choose a display to turn it off or on. With the menu open, use the arrow keys to select a display and press Return. With VoiceOver, use VO-Space to activate the item.
 
-Displays with the same name get numbered switches. If macOS still lists a monitor after you unplug it, Unplug uses serial numbers to identify the connected displays. When it can't tell which display is still connected, it hides the ambiguous switches and keeps the last verified screen on.
+If a menu item is dimmed, the text below its name explains why. For example, the last active display has to stay on. If a change fails, reopen the menu to see the error and the current checkmarks.
 
-Sleeping displays and displays that mirror another screen stay marked as on. Their switches are locked during sleep or mirroring. Unplug refreshes the menu when the screens wake.
+Displays with the same name are numbered. If macOS still lists a monitor after you unplug it, Unplug uses serial numbers to identify the connected displays. When it can't tell which display is still connected, it hides the ambiguous entries and keeps the last verified screen on.
+
+Sleeping displays and displays that mirror another screen stay marked as on. Their menu items are disabled during sleep or mirroring. Unplug refreshes the menu when the screens wake.
 
 To stop Unplug from launching at login, remove it in **System Settings → General → Login Items**.
 
@@ -68,7 +70,7 @@ To stop Unplug from launching at login, remove it in **System Settings → Gener
 
 Unplug uses the private CoreGraphics function `CGSConfigureDisplayEnabled`, the same mechanism other display utilities use to disconnect a display in software. Changes are applied for the current session only, so a restart always brings every display back.
 
-Unplug checks for a usable screen at launch, after a switch changes, when displays change and on wake. It groups notifications that arrive within a second of each other and retries up to twice if the result is unclear. Once the configuration settles with all connected displays on, hardware checks stop.
+Unplug checks for a usable screen at launch, after you turn a display on or off, when displays change and on wake. It groups notifications that arrive within a second of each other and retries up to twice if the result is unclear. Once the configuration settles with all connected displays on, hardware checks stop.
 
 If a connected display is off or Unplug still can't verify the configuration, it checks again after about a minute. This covers a missed notification when you unplug the last active screen and macOS still lists it as active. A new display or wake event cancels the wait.
 
