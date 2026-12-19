@@ -5,7 +5,6 @@ import IOKit.graphics
 import OSLog
 import ServiceManagement
 
-let log = Logger(subsystem: "com.iltekin.Unplug", category: "safety")
 let repositoryURL = URL(string: "https://github.com/iltekin/unplug")!
 
 // Private CoreGraphics/SkyLight API: BetterDisplay'in "disconnect" özelliğinin kullandığı çağrı.
@@ -25,6 +24,11 @@ struct Display {
     let vendor: UInt32
     let model: UInt32
     let serial: UInt32
+
+    func isSameDevice(as other: Display) -> Bool {
+        id == other.id && builtin == other.builtin && vendor == other.vendor
+            && model == other.model && serial == other.serial
+    }
 }
 
 struct AttachedHardware {
@@ -67,6 +71,20 @@ struct DisplaySnapshot {
     let hardware: [AttachedHardware]
     let lidClosed: Bool?
 
+    private func isConnected(_ display: Display) -> Bool {
+        guard display.id != 0, display.vendor != 0 else { return false }
+        if display.builtin { return lidClosed == false }
+        return hardware.contains { $0.confirms(display) }
+    }
+
+    var hasUsableDisplay: Bool {
+        displays.contains { $0.active && activeIDs.contains($0.id) && isConnected($0) }
+    }
+
+    func canRestore(_ display: Display) -> Bool {
+        !display.active && !activeIDs.contains(display.id) && isConnected(display)
+    }
+
     func disableRefusal(for target: Display) -> DisplayChangeError? {
         guard !target.builtin else { return .builtin }
         guard target.active, activeIDs.contains(target.id), target.vendor != 0,
@@ -86,20 +104,24 @@ struct DisplaySnapshot {
 final class DisplayManager {
     private let readSnapshot: () -> DisplaySnapshot?
     private let configure: (CGDirectDisplayID, Bool) -> Bool
+    private let waitForActivation: @MainActor () async -> Void
+    private let log: Logger
 
     init(readSnapshot: @escaping () -> DisplaySnapshot? = DisplayManager.systemSnapshot,
-         configure: @escaping (CGDirectDisplayID, Bool) -> Bool = DisplayManager.configureDisplay) {
+         configure: @escaping (CGDirectDisplayID, Bool) -> Bool = DisplayManager.configureDisplay,
+         waitForActivation: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .seconds(1)) },
+         log: Logger = Logger(subsystem: "com.iltekin.Unplug", category: "safety")) {
         self.readSnapshot = readSnapshot
         self.configure = configure
+        self.waitForActivation = waitForActivation
+        self.log = log
     }
 
     func snapshot() -> DisplaySnapshot? { readSnapshot() }
 
     func setEnabled(_ display: Display, _ enabled: Bool) throws {
         guard let state = readSnapshot() else { throw DisplayChangeError.unavailable }
-        guard let current = state.displays.first(where: { $0.id == display.id }),
-              current.vendor == display.vendor, current.model == display.model,
-              current.serial == display.serial, current.builtin == display.builtin,
+        guard let current = state.displays.first(where: { $0.isSameDevice(as: display) }),
               current.active == display.active, current.active != enabled else { throw DisplayChangeError.changed }
         if !enabled, let refusal = state.disableRefusal(for: current) { throw refusal }
         guard configure(current.id, enabled) else { throw DisplayChangeError.configuration }
@@ -114,13 +136,14 @@ final class DisplayManager {
     }
 
     private static func systemSnapshot() -> DisplaySnapshot? {
-        var names = knownNames
+        let cachedNames = knownNames
+        var names = cachedNames
         for screen in NSScreen.screens {
             if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
                 names[String(id)] = screen.localizedName
             }
         }
-        knownNames = names
+        if names != cachedNames { knownNames = names }
 
         guard let online = displayIDs(CGGetOnlineDisplayList), let all = allDisplayIDs(),
               let hardware = attachedHardware(), let active = displayIDs(CGGetActiveDisplayList) else { return nil }
@@ -198,70 +221,56 @@ final class DisplayManager {
         return result
     }
 
-    private var lastSafetyState = ""
+    private var recovering = false
+    private var recoveryAttempts: [CGDirectDisplayID: (display: Display, count: Int)] = [:]
 
-    /// Gerçekten görüntü veren ekran sayısı. Sistemin ekran listesi fişi çekilen ekranı bir süre
-    /// açık göstermeye devam edebildiği için harici ekranlar ancak kablosu da bağlıysa sayılır.
-    /// Üreticisi olmayan 1x1'lik sahte ekran da sayılmaz.
-    private func activeDisplayCount() -> Int? {
-        guard let active = Self.displayIDs(CGGetActiveDisplayList),
-              let hardware = Self.attachedHardware() else { return nil }
-        let real = active.filter { id in
-            let vendor = CGDisplayVendorNumber(id)
-            return vendor != 0 && (CGDisplayIsBuiltin(id) != 0 || hardware.contains {
-                $0.matches(vendor: vendor, model: CGDisplayModelNumber(id))
-            })
-        }
-
-        let state = "active=\(Array(active)) real=\(real) attached=\(hardware.map { "\($0.vendor)/\($0.product.map(String.init) ?? "-")" })"
-        if state != lastSafetyState {
-            log.notice("Safety check: \(state, privacy: .public)")
-            lastSafetyState = state
-        }
-        return real.count
+    private func enableForRecovery(_ id: CGDirectDisplayID) -> Bool {
+        let accepted = configure(id, true)
+        log.notice("Enable display \(id): \(accepted ? "accepted" : "failed", privacy: .public)")
+        return accepted
     }
 
-    private let defaults = UserDefaults.standard
-    private let builtinKey = "builtinDisplayID"
-
-    /// Hiç ekran kalmayınca macOS dahili ekranı listelerden düşürebiliyor; kimliğini önceden sakla.
-    private func rememberBuiltinDisplay() {
-        let ids = (Self.displayIDs(CGGetOnlineDisplayList) ?? []) + (Self.allDisplayIDs() ?? [])
-        if let id = ids.first(where: { CGDisplayIsBuiltin($0) != 0 }) {
-            defaults.set(Int(id), forKey: builtinKey)
-        }
-    }
-
-    /// Örneğin dahili ekran kapalıyken harici ekranın fişi çekilirse hiç ekran kalmaz;
-    /// bu durumda önce dahili ekranı, o da olmazsa listedeki diğer ekranları geri açar.
-    func restoreIfNoActiveDisplay() {
-        guard activeDisplayCount() == 0 else {
-            rememberBuiltinDisplay()
+    /// Zamanlayıcı ve ekran değişikliği bildirimleri aynı kurtarmayı tekrar başlatmasın.
+    @MainActor
+    func restoreIfNoActiveDisplay(atLaunch: Bool = false) async {
+        guard !recovering, var state = readSnapshot() else { return }
+        if state.hasUsableDisplay {
+            recoveryAttempts.removeAll()
+            // Eski bir sürümde kapatılmış dahili ekranı açılışta geri aç.
+            if atLaunch, let panel = state.displays.first(where: { $0.builtin && state.canRestore($0) }) {
+                _ = enableForRecovery(panel.id)
+            }
             return
         }
 
-        if let builtin = defaults.object(forKey: builtinKey) as? Int {
-            let id = CGDirectDisplayID(builtin)
-            log.notice("No active display left, turning on built-in display \(id): \(self.configure(id, true) ? "ok" : "failed", privacy: .public)")
-            return
+        recovering = true
+        defer { recovering = false }
+
+        // Yalnızca güncel listede doğrulanan ekranları dene. Kaydedilmiş kimlik eski olabilir.
+        // Ekran geri gelene veya bağlantı değişene kadar her adaya en fazla iki şans ver.
+        let candidates = state.displays.filter(state.canRestore)
+            .sorted { ($0.builtin ? 0 : 1, $0.id) < ($1.builtin ? 0 : 1, $1.id) }
+        recoveryAttempts = recoveryAttempts.filter { _, attempt in
+            candidates.contains { $0.isSameDevice(as: attempt.display) }
         }
+        for candidate in candidates {
+            let id = candidate.id
+            let attempts = recoveryAttempts[id]?.count ?? 0
+            guard attempts < 2,
+                  state.displays.contains(where: { $0.isSameDevice(as: candidate) && state.canRestore($0) })
+            else { continue }
+            recoveryAttempts[id] = (candidate, attempts + 1)
 
-        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
-        var count: UInt32 = 0
-        guard CGSGetDisplayList(UInt32(ids.count), &ids, &count) == .success else { return }
-        let candidates = ids.prefix(Int(count)).filter { CGDisplayIsActive($0) == 0 }
-        log.notice("No active display left and built-in unknown, turning on \(Array(candidates), privacy: .public)")
-        for id in candidates { _ = configure(id, true) }
-    }
-
-    /// Dahili ekran artık menüden kapatılamıyor; eski bir sürümle kapatılmış kaldıysa geri aç.
-    /// Kapak kapalıyken dahili ekran zaten kapalıdır, o zaman dokunma.
-    func turnOnBuiltinDisplayIfLidOpen() {
-        rememberBuiltinDisplay()
-        guard Self.isLidClosed() == false, let builtin = defaults.object(forKey: builtinKey) as? Int else { return }
-        let id = CGDirectDisplayID(builtin)
-        guard CGDisplayIsActive(id) == 0 else { return }
-        log.notice("Built-in display \(id) was off, turning it on: \(self.configure(id, true) ? "ok" : "failed", privacy: .public)")
+            // Başarılı yapılandırma henüz görüntü geldiği anlamına gelmez.
+            if enableForRecovery(id) { await waitForActivation() }
+            guard let current = readSnapshot() else { return }
+            if current.hasUsableDisplay {
+                recoveryAttempts.removeAll()
+                log.notice("Usable display confirmed after trying \(id)")
+                return
+            }
+            state = current
+        }
     }
 
     private static func isLidClosed() -> Bool? {
@@ -393,14 +402,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: NSWorkspace.didWakeNotification, object: nil)
         // Değişiklik bildirimi kaçarsa kullanıcı ekransız kalmasın diye ayrıca düzenli kontrol.
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            self?.manager.restoreIfNoActiveDisplay()
+            Task { @MainActor in await self?.manager.restoreIfNoActiveDisplay() }
         }
         // Penceresiz arka plan uygulaması App Nap'e girip bu kontrolü geciktirmesin.
         appNapBlocker = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep],
             reason: "Turns a display back on if none is left")
-        manager.restoreIfNoActiveDisplay()
-        manager.turnOnBuiltinDisplayIfLidOpen()
+        Task { await manager.restoreIfNoActiveDisplay(atLaunch: true) }
 
         // Bilgisayar her açıldığında Unplug da açılsın.
         if SMAppService.mainApp.status != .enabled {
@@ -428,7 +436,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Değişiklikler art arda geldiği için sistem durulunca tek sefer kontrol eder.
     @objc func scheduleSafetyCheck() {
         safetyCheck?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.manager.restoreIfNoActiveDisplay() }
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in await self?.manager.restoreIfNoActiveDisplay() }
+        }
         safetyCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
@@ -490,7 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 #if TESTING
-MainActor.assumeIsolated { runDisplayTests() }
+await runDisplayTests()
 #else
 let app = NSApplication.shared
 let delegate = AppDelegate()
