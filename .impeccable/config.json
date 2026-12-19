@@ -1,0 +1,35 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "docs/index.html"
+        ],
+        "createdAt": "2026-12-19T17:15:09.778Z",
+        "reason": "Codex: the illustrated menu bar centers its labels with flex and both mock screens center No Signal with grid. The rendered text clears the edges."
+      },
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "docs/index.html"
+        ],
+        "createdAt": "2026-12-19T17:15:09.792Z",
+        "reason": "Codex: the offset #101e3c shadow belongs to the light theme. Both dark theme selectors use a black shadow."
+      },
+      {
+        "rule": "radial-halo",
+        "value": "*",
+        "files": [
+          "docs/index.html"
+        ],
+        "createdAt": "2026-12-19T17:15:09.807Z",
+        "reason": "Codex: #e4efff is the light theme closing section color. Both dark theme selectors replace it with #15253d."
+      }
+    ]
+  }
+}
