@@ -6,6 +6,7 @@ enum DisplayTests {
     @MainActor
     static func main() async {
         testChanges()
+        testOperationFailures()
         testAmbiguousConnections()
         await testCallbackBurst()
         await testDisplayTransitions()
@@ -33,19 +34,19 @@ private func testChanges() {
             try manager.setEnabled(target, enabled)
             fatalError("Expected refusal at line \(line)")
         } catch {
-            precondition(error as? DisplayChangeError == reason, "Unexpected error at line \(line): \(error)")
+            precondition(error == reason, "Unexpected error at line \(line): \(error)")
         }
         precondition(fake.requests.isEmpty, "Configuration attempted at line \(line)")
     }
 
-    expectRefusal(.unavailable, nil)
+    expectRefusal(.discovery(.onlineCount, code: 1001), nil)
     expectRefusal(.builtin, snapshot([a, builtin], lidClosed: false), target: builtin)
-    expectRefusal(.changed, snapshot([b, builtin], lidClosed: false))
-    expectRefusal(.changed, snapshot([display(1, serial: 2), b]))
-    expectRefusal(.changed, snapshot([display(1, builtin: true), b]))
+    expectRefusal(.unavailable, snapshot([b, builtin], lidClosed: false))
+    expectRefusal(.unavailable, snapshot([display(1, serial: 2), b]))
+    expectRefusal(.unavailable, snapshot([display(1, builtin: true), b]))
     expectRefusal(.changed, snapshot([off, b]))
     expectRefusal(.changed, snapshot([a, b]), target: off)
-    expectRefusal(.changed, snapshot([a, b], attached: [b]))
+    expectRefusal(.unavailable, snapshot([a, b], attached: [b]))
     expectRefusal(.changed, snapshot([a, b], activeIDs: [b.id]))
     expectRefusal(.lastDisplay, snapshot([a]))
     expectRefusal(.lastDisplay, snapshot([a, builtin]))
@@ -70,7 +71,7 @@ private func testChanges() {
     expectRefusal(.changed, snapshot([sleeping, b]), target: off, enabled: true)
     expectRefusal(.asleep, snapshot([off, display(2, active: false, online: true, asleep: true)]),
                   target: off, enabled: true)
-    expectRefusal(.unavailable, nil, target: off, enabled: true)
+    expectRefusal(.discovery(.onlineCount, code: 1001), nil, target: off, enabled: true)
     expectRefusal(.unavailable, snapshot([off, b], attached: [b]), target: off, enabled: true)
 
     for state in [snapshot([a, builtin], lidClosed: false), snapshot([a, b]), snapshot([a, identical])] {
@@ -81,13 +82,41 @@ private func testChanges() {
     }
 
     // A successful request alone cannot change what the next snapshot reports.
-    precondition(manager.snapshot()?.displays.first?.isOn == true)
+    precondition(try! manager.snapshot().displays.first?.isOn == true)
     fake.state = snapshot([off, b])
-    precondition(manager.snapshot()?.displays.first?.isOn == false)
+    precondition(try! manager.snapshot().displays.first?.isOn == false)
     try! manager.setEnabled(off, true)
     precondition(fake.requests == [Request(id: off.id, enabled: true)])
-    precondition(manager.snapshot()?.displays.first?.isOn == false)
+    precondition(try! manager.snapshot().displays.first?.isOn == false)
     print("Configuration requests and observed display state passed")
+}
+
+@MainActor
+private func testOperationFailures() {
+    let fake = FakeDisplays()
+    let target = display(1)
+    let both = snapshot([target, display(2)])
+    func expectFailure(_ expected: DisplayChangeError, diagnostic: String, line: UInt = #line) {
+        do {
+            try fake.manager.setEnabled(target, false)
+            fatalError("Expected failure at line \(line)")
+        } catch {
+            precondition(error == expected && error.diagnostic == diagnostic, "Unexpected failure at line \(line): \(error)")
+        }
+    }
+
+    expectFailure(.discovery(.onlineCount, code: 1001), diagnostic: "Discovery onlineCount (CGError 1001)")
+    precondition(fake.requests.isEmpty)
+    fake.state = both
+    fake.failures = [target.id]
+    for stage in [DisplayChangeError.Stage.begin, .configure, .complete] {
+        fake.configurationFailure = .configuration(stage, code: 1002)
+        expectFailure(fake.configurationFailure, diagnostic: "Configuration \(stage.rawValue) (CGError 1002)")
+    }
+    fake.failures.removeAll()
+    try! fake.manager.setEnabled(target, false)
+    precondition(fake.requests == Array(repeating: Request(id: target.id, enabled: false), count: 4))
+    print("Display failure stages, diagnostic error codes and retry passed")
 }
 
 @MainActor
@@ -97,7 +126,10 @@ private func testCallbackBurst() async {
     var pending: [ScheduledRefresh] = []
     let checks = DisplayChecks(manager: fake.manager, scheduleRefresh: { pending.append($0) })
     var results: [DisplaySnapshot?] = []
-    checks.onVerified = { results.append($0) }
+    checks.onVerified = { state, unconfirmed in
+        precondition(unconfirmed.isEmpty)
+        results.append(state)
+    }
 
     await Task.detached {
         for _ in 0..<40 { checks.displayChanged() }

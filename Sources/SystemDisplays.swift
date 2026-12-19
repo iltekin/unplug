@@ -3,6 +3,7 @@ import CoreGraphics
 import Darwin
 import IOKit
 import IOKit.graphics
+import OSLog
 
 // A disconnected display disappears from the public online list. Only offer
 // switching if we can both find it again and enable it.
@@ -29,33 +30,43 @@ struct PrivateDisplayAPI {
         configureEnabled = unsafeBitCast(configure, to: ConfigureEnabled.self)
     }
 
-    func allDisplayIDs() -> [CGDirectDisplayID]? {
+    func allDisplayIDs() throws(DisplayChangeError) -> [CGDirectDisplayID] {
         var ids = [CGDirectDisplayID](repeating: 0, count: 32)
         var count: UInt32 = 0
-        guard getDisplayList(UInt32(ids.count), &ids, &count) == .success, count < ids.count else { return nil }
+        let result = getDisplayList(UInt32(ids.count), &ids, &count)
+        guard result == .success else { throw .discovery(.allDisplays, code: result.rawValue) }
+        guard count < ids.count else { throw .discovery(.allDisplays) }
         return Array(ids.prefix(Int(count)))
     }
 
     func configure(_ id: CGDirectDisplayID, _ enabled: Bool,
                    begin: (UnsafeMutablePointer<CGDisplayConfigRef?>) -> CGError = CGBeginDisplayConfiguration,
                    cancel: (CGDisplayConfigRef) -> CGError = CGCancelDisplayConfiguration,
-                   complete: (CGDisplayConfigRef, CGConfigureOption) -> CGError = CGCompleteDisplayConfiguration) -> Bool {
+                   complete: (CGDisplayConfigRef, CGConfigureOption) -> CGError = CGCompleteDisplayConfiguration) throws(DisplayChangeError) {
         var config: CGDisplayConfigRef?
-        guard begin(&config) == .success, let config else { return false }
-        guard configureEnabled(config, id, enabled) == .success else {
-            _ = cancel(config)
-            return false
+        let started = begin(&config)
+        guard started == .success else { throw .configuration(.begin, code: started.rawValue) }
+        guard let config else { throw .configuration(.begin) }
+        let staged = configureEnabled(config, id, enabled)
+        guard staged == .success else {
+            let cancelled = cancel(config)
+            if cancelled != .success {
+                Logger(subsystem: "com.iltekin.Unplug", category: "safety")
+                    .error("Cancel display \(id) configuration failed (CGError \(cancelled.rawValue))")
+            }
+            throw .configuration(.configure, code: staged.rawValue)
         }
         // Completion consumes the configuration even when the commit fails.
-        return complete(config, .forSession) == .success
+        let committed = complete(config, .forSession)
+        guard committed == .success else { throw .configuration(.complete, code: committed.rawValue) }
     }
 }
 
 extension DisplayManager {
     convenience init?(api: PrivateDisplayAPI? = PrivateDisplayAPI.system) {
         guard let api else { return nil }
-        self.init(readSnapshot: { SystemDisplays.snapshot(api) },
-                  configure: { api.configure($0, $1) })
+        self.init(readSnapshot: { () throws(DisplayChangeError) in try SystemDisplays.snapshot(api) },
+                  configure: { (id, enabled) throws(DisplayChangeError) in try api.configure(id, enabled) })
     }
 }
 
@@ -69,7 +80,7 @@ enum SystemDisplays {
         set { UserDefaults.standard.set(newValue, forKey: namesKey) }
     }
 
-    static func snapshot(_ api: PrivateDisplayAPI) -> DisplaySnapshot? {
+    static func snapshot(_ api: PrivateDisplayAPI) throws(DisplayChangeError) -> DisplaySnapshot {
         let cachedNames = knownNames
         var names = cachedNames
         for screen in NSScreen.screens {
@@ -79,12 +90,16 @@ enum SystemDisplays {
         }
         if names != cachedNames { knownNames = names }
 
-        guard let online = displayIDs(CGGetOnlineDisplayList), let all = api.allDisplayIDs(),
-              let hardware = attachedHardware(), let active = displayIDs(CGGetActiveDisplayList) else { return nil }
+        let online = try displayIDs(count: .onlineCount, fill: .onlineList, CGGetOnlineDisplayList)
+        let all = try api.allDisplayIDs()
+        let hardware = try attachedHardware()
+        let active = try displayIDs(count: .activeCount, fill: .activeList, CGGetActiveDisplayList)
         let onlineIDs = Set(online)
         let activeIDs = Set(active)
         // A screen missing from the private list might be impossible to find once offline.
-        guard activeIDs.isSubset(of: onlineIDs), onlineIDs.isSubset(of: all) else { return nil }
+        guard activeIDs.isSubset(of: onlineIDs), onlineIDs.isSubset(of: all) else {
+            throw .discovery(.inconsistentLists)
+        }
         let ids = onlineIDs.union(all.filter { CGDisplayVendorNumber($0) != 0 })
 
         // Fişi çekilen ekranın kimliği listede kalabilir. Tüm kimlikleri birlikte eşleştir.
@@ -107,26 +122,32 @@ enum SystemDisplays {
     }
 
     static func displayIDs(
+        count countQuery: DisplayChangeError.Query, fill fillQuery: DisplayChangeError.Query,
         _ list: (UInt32, UnsafeMutablePointer<CGDirectDisplayID>?, UnsafeMutablePointer<UInt32>?) -> CGError
-    ) -> [CGDirectDisplayID]? {
+    ) throws(DisplayChangeError) -> [CGDirectDisplayID] {
         var count: UInt32 = 0
-        guard list(0, nil, &count) == .success, count < UInt32.max else { return nil }
+        let counted = list(0, nil, &count)
+        guard counted == .success else { throw .discovery(countQuery, code: counted.rawValue) }
+        guard count < UInt32.max else { throw .discovery(countQuery) }
         // İki çağrı arasında liste büyürse kesilmiş sonucu da fark edebilmek için fazladan bir yer ayır.
         let capacity = count + 1
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(capacity))
-        guard list(capacity, &ids, &count) == .success, count == capacity - 1 else { return nil }
+        let filled = list(capacity, &ids, &count)
+        guard filled == .success else { throw .discovery(fillQuery, code: filled.rawValue) }
+        guard count == capacity - 1 else { throw .discovery(fillQuery) }
         return Array(ids.prefix(Int(count)))
     }
 
     /// Kabloyla bağlı ekranların üretici/model kimlikleri. Apple Silicon'da her ekran çıkışının
     /// bir framebuffer'ı vardır ve yalnızca bağlı bir ekran varken "DisplayAttributes" taşır;
     /// Intel Mac'lerde bağlı her ekran için bir IODisplayConnect bulunur.
-    private static func attachedHardware() -> [AttachedHardware]? {
+    private static func attachedHardware() throws(DisplayChangeError) -> [AttachedHardware] {
         var result: [AttachedHardware] = []
         for serviceClass in ["IOMobileFramebuffer", "IODisplayConnect"] {
             var connections: [AttachedHardware] = []
             var iterator: io_iterator_t = 0
-            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(serviceClass), &iterator) == KERN_SUCCESS else { return nil }
+            let status = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(serviceClass), &iterator)
+            guard status == KERN_SUCCESS else { throw .discovery(.hardware, code: status) }
             // Eşleşen servis yoksa başarılı sorgu boş bir tanıtıcı döndürebilir.
             guard iterator != 0 else { continue }
             defer { IOObjectRelease(iterator) }
@@ -146,7 +167,7 @@ enum SystemDisplays {
                                                         serial: (info[kDisplaySerialNumber] as? NSNumber)?.uint32Value ?? 0))
                 }
             }
-            guard IOIteratorIsValid(iterator) != 0 else { return nil }
+            guard IOIteratorIsValid(iterator) != 0 else { throw .discovery(.hardware) }
             // Aynı fiziksel ekranı iki farklı servis sınıfından sayma.
             result += connections.filter { device in
                 !result.contains { $0.vendor == device.vendor && $0.product == device.product }

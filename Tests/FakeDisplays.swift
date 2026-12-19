@@ -12,18 +12,22 @@ final class FakeDisplays {
     var reads = 0
     var requests: [Request] = []
     var failures: Set<UInt32> = []
+    var configurationFailure: DisplayChangeError = .configuration(.configure, code: 1000)
+    var onConfigure: (@MainActor () -> Void)?
     var waits = 0
     var onWait: (@MainActor () async -> Void)?
     var log = Logger(subsystem: "com.iltekin.Unplug.tests", category: "safety")
 
     lazy var manager = DisplayManager(
-        readSnapshot: { [unowned self] in
+        readSnapshot: { [unowned self] () throws(DisplayChangeError) in
             self.reads += 1
-            return self.state
+            guard let state = self.state else { throw .discovery(.onlineCount, code: 1001) }
+            return state
         },
-        configure: { [unowned self] id, enabled in
+        configure: { [unowned self] (id, enabled) throws(DisplayChangeError) in
             self.requests.append(Request(id: id, enabled: enabled))
-            return !self.failures.contains(id)
+            self.onConfigure?()
+            if self.failures.contains(id) { throw self.configurationFailure }
         },
         waitForRefresh: { [unowned self] in
             self.waits += 1

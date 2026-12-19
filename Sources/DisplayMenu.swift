@@ -16,9 +16,10 @@ final class DisplayMenu: NSObject, NSMenuDelegate {
     private let manager: DisplayManager?
     private let loginService: LoginService
     private let presentLoginAlert: @MainActor (NSAlert) -> Void
+    private let presentDisplayAlert: @MainActor (NSAlert) -> Void
     private let scheduleRefresh: @MainActor (ScheduledRefresh) -> Void
     private weak var openMenu: NSMenu?
-    private var pendingMenuError: Error?
+    private var pendingMenuError: DisplayChangeError?
     let checks: DisplayChecks?
 
     init(manager: DisplayManager?,
@@ -29,18 +30,27 @@ final class DisplayMenu: NSObject, NSMenuDelegate {
                  SMAppService.openSystemSettingsLoginItems()
              }
          },
+         presentDisplayAlert: @escaping @MainActor (NSAlert) -> Void = { alert in
+             NSApp.activate(ignoringOtherApps: true)
+             alert.runModal()
+         },
          scheduleRefresh: @escaping @MainActor (ScheduledRefresh) -> Void = {
              work in DispatchQueue.main.asyncAfter(deadline: .now() + 1) { work.perform() }
          }) {
         self.manager = manager
         self.loginService = loginService
         self.presentLoginAlert = presentLoginAlert
+        self.presentDisplayAlert = presentDisplayAlert
         self.scheduleRefresh = scheduleRefresh
         self.checks = manager.map { DisplayChecks(manager: $0, scheduleRefresh: scheduleRefresh) }
         super.init()
-        checks?.onVerified = { [weak self] state in
-            guard let self, let menu = openMenu else { return }
-            populateMenu(menu, state: state, retry: false)
+        checks?.onVerified = { [weak self] state, unconfirmed in
+            guard let self else { return }
+            if !unconfirmed.isEmpty {
+                report(.unconfirmed, displays: unconfirmed, menu: openMenu, state: state)
+            } else if let menu = openMenu {
+                populateMenu(menu, state: state, retry: false)
+            }
         }
     }
 
@@ -67,19 +77,20 @@ final class DisplayMenu: NSObject, NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) { openMenu = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        populateMenu(menu, state: manager?.snapshot(), error: pendingMenuError)
+        populateMenu(menu, state: try? manager?.snapshot(), error: pendingMenuError)
     }
 
-    private func populateMenu(_ menu: NSMenu, state: DisplaySnapshot?, error: Error? = nil, retry: Bool = true) {
+    private func populateMenu(_ menu: NSMenu, state: DisplaySnapshot?, error: DisplayChangeError? = nil, retry: Bool = true) {
         // AppKit must not re-enable a protected display just because it has an action.
         menu.autoenablesItems = false
         menu.removeAllItems()
         let title: String
         if manager == nil {
             title = NSLocalizedString("Unplug can't switch displays on this version of macOS.", comment: "Required display functions are missing")
+        } else if state == nil {
+            title = DisplayChangeError.discoveryMessage
         } else {
-            title = error?.localizedDescription ?? (state == nil ? DisplayChangeError.unavailable.localizedDescription
-                : NSLocalizedString("Displays", comment: "Menu header"))
+            title = error?.localizedDescription ?? NSLocalizedString("Displays", comment: "Menu header")
         }
         let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         header.isEnabled = false
@@ -87,7 +98,7 @@ final class DisplayMenu: NSObject, NSMenuDelegate {
         if let manager, state == nil && retry {
             scheduleRefresh(ScheduledRefresh { [weak self, weak menu, weak header] in
                 guard let self, let menu, let header, menu.items.first === header else { return }
-                populateMenu(menu, state: manager.snapshot(), retry: false)
+                populateMenu(menu, state: try? manager.snapshot(), retry: false)
             })
         }
 
@@ -198,14 +209,36 @@ final class DisplayMenu: NSObject, NSMenuDelegate {
         guard let manager, item.isEnabled, let menu = item.menu, let display = item.representedObject as? Display else { return }
         do {
             try manager.setEnabled(display, !display.isOn)
+            pendingMenuError = nil
             checks?.didToggle(display)
         } catch {
-            // Native menu actions close the menu. Keep the error for the next opening too.
-            pendingMenuError = error
-            populateMenu(menu, state: manager.snapshot(), error: error)
-            NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested, userInfo: [
-                .announcement: error.localizedDescription, .priority: NSAccessibilityPriorityLevel.high.rawValue
-            ])
+            if case .configuration = error { checks?.scheduleSafetyCheck() }
+            report(error, displays: [display], menu: menu, state: try? manager.snapshot())
         }
+    }
+
+    private func report(_ error: DisplayChangeError, displays: [Display], menu: NSMenu?, state: DisplaySnapshot?) {
+        if let menu { populateMenu(menu, state: state, error: error) }
+        let names = ListFormatter.localizedString(byJoining: displays.map(\.name))
+        let format = error == .unconfirmed
+            ? NSLocalizedString("Couldn't confirm the change to %@", comment: "Unverified display names")
+            : NSLocalizedString("Couldn't switch %@", comment: "Display name")
+        let title = String(format: format, names)
+        let detail = error.recoverySuggestion ?? error.localizedDescription
+        // A delayed check may finish while the user is already reading the menu.
+        if error == .unconfirmed, openMenu != nil {
+            NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested, userInfo: [
+                .announcement: "\(title). \(detail)", .priority: NSAccessibilityPriorityLevel.high.rawValue
+            ])
+            return
+        }
+
+        pendingMenuError = error
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: NSLocalizedString("OK", comment: "Dismiss display warning"))
+        presentDisplayAlert(alert)
     }
 }

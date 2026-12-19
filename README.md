@@ -58,7 +58,9 @@ Requires macOS 13 Ventura or later.
 
 Open the two-displays menu and choose a display to turn it off or on. With the menu open, use the arrow keys to select a display and press Return. With VoiceOver, use VO-Space to activate the item.
 
-If a menu item is dimmed, the text below its name explains why. For example, the last active display has to stay on. If a change fails, reopen the menu to see the error and the current checkmarks.
+If a menu item is dimmed, the text below its name explains why. For example, the last active display has to stay on.
+
+If a change fails or Unplug can't confirm it, Unplug explains what to try next. Reopen the menu to check the current display state. If Unplug can't read the display list, it shows a message and retries. Background checks never open alerts on their own.
 
 Displays with the same name are numbered. If macOS still lists a monitor after you unplug it, Unplug uses serial numbers to identify the connected displays. When it can't tell which display is still connected, it hides the ambiguous entries and keeps the last verified screen on.
 
@@ -95,7 +97,7 @@ The build checks both architectures for direct imports of the private functions.
 
 Run `./test.sh --core` to test display safety, recovery and callback handling with simulated snapshots. These tests run without AppKit, hardware queries or user preferences.
 
-Run `./test.sh` for the full suite. It also checks both architectures in Swift 6 mode with warnings treated as errors and tests the English and Turkish menus, including missing private functions. The tests leave your monitors and login preferences unchanged.
+Run `./test.sh` for the full suite. It also checks both architectures in Swift 6 mode with warnings treated as errors and tests the English and Turkish menus, including missing private functions, failed display changes and retries. The tests leave your monitors and login preferences unchanged.
 
 The app icon is generated from code. To regenerate it after a change:
 

@@ -24,13 +24,13 @@ final class ScheduledRefresh {
 final class DisplayChecks: NSObject {
     private let manager: DisplayManager
     private let scheduleRefresh: @MainActor (ScheduledRefresh) -> Void
-    var onVerified: (@MainActor (DisplaySnapshot?) -> Void)?
+    var onVerified: (@MainActor (DisplaySnapshot?, [Display]) -> Void)?
 
     private var safetyCheck: ScheduledRefresh?
     private(set) var verification: Task<Void, Never>?
     private(set) var fallback: Timer?
     private var launchPending = false
-    private var toggled: Display?
+    private var pendingToggles: [Display] = []
     private var checkAgain = false
 
     init(manager: DisplayManager, scheduleRefresh: @escaping @MainActor (ScheduledRefresh) -> Void) {
@@ -44,7 +44,8 @@ final class DisplayChecks: NSObject {
     }
 
     func didToggle(_ display: Display) {
-        toggled = display
+        pendingToggles.removeAll { $0.id == display.id }
+        pendingToggles.append(display)
         scheduleSafetyCheck()
     }
 
@@ -79,13 +80,14 @@ final class DisplayChecks: NSObject {
         let process = ProcessInfo.processInfo
         let activity = process.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                              reason: "Verify display availability")
+        let state = await manager.restoreIfNoActiveDisplay(atLaunch: launchPending)
+        var unconfirmed: [Display] = []
         defer {
             process.endActivity(activity)
             verification = nil
+            onVerified?(state, unconfirmed)
         }
-        let state = await manager.restoreIfNoActiveDisplay(atLaunch: launchPending)
         if state != nil || retries == 0 { launchPending = false }
-        onVerified?(state)
 
         // Kurtarma sürerken gelen bildirimleri kaybetme.
         if checkAgain {
@@ -93,12 +95,15 @@ final class DisplayChecks: NSObject {
             enqueueCheck(retries: 2)
             return
         }
-        let unsettled = state?.needsRetry(after: toggled) ?? true
+        if let state { pendingToggles.removeAll(where: state.confirmsToggle) }
+        let unsettled = !pendingToggles.isEmpty || (state?.needsRetry ?? true)
         if retries > 0 && unsettled {
             enqueueCheck(retries: retries - 1)
             return
         }
-        toggled = nil
+        // Only a user action can produce feedback, once, after the last fast retry.
+        unconfirmed = pendingToggles
+        pendingToggles.removeAll()
         // Etkin görünen ekranın kablosu sessizce çekilirse kapalı ekranı kurtar.
         if unsettled || state?.hasRestorableDisplay == true {
             fallback = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] timer in

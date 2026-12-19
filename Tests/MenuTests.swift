@@ -48,6 +48,7 @@ enum MenuTests {
         testNativeMenu()
         testPrivateDisplayAPI()
         testLaunchAtLogin()
+        await testDisplayFailures()
         await testIdenticalDisplays()
         await testMenuRefresh()
         await testVerification()
@@ -64,7 +65,9 @@ private func testDisplayActions() {
     let manager = fake.manager
 
     // Exercise the real menu row and action without launching the app or registering login items.
-    let delegate = DisplayMenu(manager: manager, loginService: FakeLoginService())
+    var alerts: [NSAlert] = []
+    let delegate = DisplayMenu(manager: manager, loginService: FakeLoginService(),
+                               presentDisplayAlert: { alerts.append($0) })
     let menu = NSMenu()
     func staleClick(_ state: DisplaySnapshot?, expected: DisplayChangeError,
                     initial: DisplaySnapshot = snapshot([a, b])) {
@@ -73,19 +76,24 @@ private func testDisplayActions() {
         let row = menu.displayItems[0]
         precondition(row.isEnabled && row.state == .on)
         fake.state = state
+        let before = alerts.count
         menu.activate(row)
         precondition(row.state == .on)
         precondition(fake.requests.isEmpty)
         precondition(menu.items.first?.title == expected.localizedDescription)
+        precondition(alerts.count == before + 1 && alerts.last?.informativeText == expected.localizedDescription)
+        precondition(alerts.last?.messageText.contains(row.display.name) == true)
     }
 
     staleClick(snapshot([a]), expected: .lastDisplay)
     precondition(menu.displayItems.count == 1 && !menu.displayItems[0].isEnabled)
     precondition(menu.displayItems[0].visibleReason == DisplayChangeError.lastDisplay.localizedDescription)
-    staleClick(nil, expected: .unavailable)
+    staleClick(nil, expected: .discovery(.onlineCount, code: 1001))
     precondition(menu.displayItems.isEmpty)
-    staleClick(snapshot([display(1, serial: 2), b]), expected: .changed)
-    staleClick(snapshot([b]), expected: .changed)
+    precondition(menu.item(withTitle: NSLocalizedString("No external displays", comment: "")) == nil)
+    staleClick(snapshot([display(1, serial: 2), b]), expected: .unavailable)
+    staleClick(snapshot([b]), expected: .unavailable)
+    staleClick(snapshot([off, b]), expected: .changed)
     staleClick(snapshot([a, builtin]), expected: .lastDisplay, initial: snapshot([a, builtin], lidClosed: false))
     print("Stale menu refusals passed")
 
@@ -114,14 +122,136 @@ private func testDisplayActions() {
 }
 
 @MainActor
+private func testDisplayFailures() async {
+    let turkish = CommandLine.arguments.last == "(tr)"
+    let fake = FakeDisplays()
+    let on = display(1, name: "Desk")
+    let off = display(1, active: false, name: "Desk")
+    let other = display(2)
+    let bothOn = snapshot([on, other])
+    let oneOff = snapshot([off, other])
+    var pending: [ScheduledRefresh] = []
+    var alerts: [NSAlert] = []
+    let delegate = DisplayMenu(manager: fake.manager, loginService: FakeLoginService(),
+                               presentDisplayAlert: { alerts.append($0) },
+                               scheduleRefresh: { pending.append($0) })
+    let checks = delegate.checks!
+    let menu = NSMenu()
+
+    func toggle() {
+        delegate.menuNeedsUpdate(menu)
+        delegate.menuWillOpen(menu)
+        let row = menu.displayItems.first { $0.display.id == on.id }!
+        delegate.menuDidClose(menu)
+        menu.activate(row)
+    }
+
+    func advance() async {
+        await drainDisplayEvents()
+        let work = pending
+        pending.removeAll()
+        precondition(work.contains { !$0.isCancelled })
+        for item in work { item.perform() }
+        await checks.verification?.value
+    }
+
+    // macOS may change state even when a transaction fails. Read it again immediately.
+    fake.failures = [on.id]
+    for stage in [DisplayChangeError.Stage.begin, .configure, .complete] {
+        fake.configurationFailure = .configuration(stage, code: CGError.failure.rawValue)
+        fake.state = bothOn
+        fake.onConfigure = { [unowned fake] in fake.state = stage == .complete ? oneOff : bothOn }
+        let before = fake.reads
+        toggle()
+        precondition(fake.reads == before + 3 && alerts.count == 1)
+        let alert = alerts.removeFirst()
+        precondition(alert.messageText == (turkish ? "Desk ekranının durumu değiştirilemedi" : "Couldn't switch Desk"))
+        precondition(alert.informativeText == (turkish
+            ? "Tekrar denemeden önce menüyü yeniden açıp ekranın durumunu kontrol edin."
+            : "Reopen the menu to check the display before trying again."))
+        precondition(alert.buttons.first?.title == (turkish ? "Tamam" : "OK"))
+        precondition(menu.displayItems.first { $0.display.id == on.id }?.state == (stage == .complete ? .off : .on))
+        await advance()
+        precondition(alerts.isEmpty)
+    }
+
+    // A successful retry stays off until a fresh read confirms it is on.
+    fake.failures.removeAll()
+    fake.onConfigure = nil
+    toggle()
+    precondition(fake.requests.last == Request(id: on.id, enabled: true))
+    delegate.menuNeedsUpdate(menu)
+    delegate.menuWillOpen(menu)
+    await advance()
+    precondition(menu.displayItems.first { $0.display.id == on.id }?.state == .off)
+    fake.state = bothOn
+    await advance()
+    precondition(menu.items.first?.title == NSLocalizedString("Displays", comment: ""))
+    precondition(menu.displayItems.allSatisfy { $0.state == .on } && alerts.isEmpty && pending.isEmpty)
+    delegate.menuDidClose(menu)
+
+    // No confirmation from the system. Neither a missing target nor a reused ID proves success.
+    toggle()
+    for state in [bothOn, snapshot([other]), snapshot([display(1, active: false, serial: 99), other])] {
+        fake.state = state
+        precondition(alerts.isEmpty)
+        await advance()
+    }
+    precondition(alerts.count == 1 && pending.isEmpty)
+    precondition(alerts[0].messageText == (turkish ? "Desk için değişiklik doğrulanamadı" : "Couldn't confirm the change to Desk"))
+    precondition(alerts[0].informativeText == (turkish
+        ? "Tekrar denemeden önce Sistem Ayarları’nda ekranın durumunu kontrol edin."
+        : "Check the display in System Settings before trying again."))
+
+    // A failed refresh takes precedence over a pending message and never shows the empty state.
+    fake.state = nil
+    delegate.menuNeedsUpdate(menu)
+    delegate.menuWillOpen(menu)
+    precondition(menu.items.first?.title == DisplayChangeError.discoveryMessage)
+    precondition(menu.item(withTitle: NSLocalizedString("No external displays", comment: "")) == nil)
+    checks.fallback!.fire()
+    await advance()
+    precondition(alerts.count == 1 && menu.displayItems.isEmpty)
+    fake.state = bothOn
+    checks.scheduleSafetyCheck()
+    await advance()
+    precondition(menu.displayItems.count == 2 && alerts.count == 1)
+    delegate.menuDidClose(menu)
+
+    // If the menu is already open when retries run out, show the error inline.
+    toggle()
+    delegate.menuNeedsUpdate(menu)
+    delegate.menuWillOpen(menu)
+    for _ in 0..<3 { await advance() }
+    let header = menu.items[0]
+    precondition(alerts.count == 1 && header.title == DisplayChangeError.unconfirmed.localizedDescription)
+    precondition(header.accessibilityTitle() == header.title && menu.displayItems.allSatisfy { $0.state == .on })
+    delegate.menuDidClose(menu)
+    print("Display failure alerts, system refresh, successful retry and quiet background checks passed")
+}
+
+@MainActor
 private func testPrivateDisplayAPI() {
+    func expectFailure(_ expected: DisplayChangeError, line: UInt = #line, _ operation: () throws -> Void) {
+        do {
+            try operation()
+            fatalError("Expected failure at line \(line)")
+        } catch {
+            precondition(error as? DisplayChangeError == expected, "Unexpected error at line \(line): \(error)")
+        }
+    }
+
     // A failed count or fill must not be interpreted as a successful empty active list.
-    precondition(SystemDisplays.displayIDs { _, _, _ in .failure } == nil)
-    precondition(SystemDisplays.displayIDs { _, ids, count in
-        count?.pointee = 0
-        return ids == nil ? .success : .failure
-    } == nil)
-    precondition(SystemDisplays.displayIDs { _, _, count in
+    expectFailure(.discovery(.activeCount, code: CGError.illegalArgument.rawValue)) {
+        _ = try SystemDisplays.displayIDs(count: .activeCount, fill: .activeList) { _, _, _ in .illegalArgument }
+    }
+    expectFailure(.discovery(.onlineList, code: CGError.failure.rawValue)) {
+        _ = try SystemDisplays.displayIDs(count: .onlineCount, fill: .onlineList) { _, ids, count in
+            count?.pointee = 0
+            return ids == nil ? .success : .failure
+        }
+    }
+    precondition(try! SystemDisplays.displayIDs(count: .activeCount, fill: .activeList) { _, _, count in
         count?.pointee = 0
         return .success
     } == [])
@@ -133,10 +263,14 @@ private func testPrivateDisplayAPI() {
         count.pointee = 2
         return .success
     }
+    struct Transaction {
+        var request: Request?
+        var result: CGError
+    }
     let configure: PrivateDisplayAPI.ConfigureEnabled = { config, id, enabled in
-        let request = UnsafeMutablePointer<Request?>(config)
-        request.pointee = Request(id: id, enabled: enabled)
-        return id == 1 ? .success : .failure
+        let transaction = UnsafeMutablePointer<Transaction>(config)
+        transaction.pointee.request = Request(id: id, enabled: enabled)
+        return transaction.pointee.result
     }
     func resolve(_ list: PrivateDisplayAPI.GetDisplayList?, _ configure: PrivateDisplayAPI.ConfigureEnabled?) -> PrivateDisplayAPI? {
         PrivateDisplayAPI { name in
@@ -177,21 +311,35 @@ private func testPrivateDisplayAPI() {
         count.pointee = capacity
         return .success
     }
-    precondition(resolve(failedList, configure)!.allDisplayIDs() == nil)
-    precondition(resolve(fullList, configure)!.allDisplayIDs() == nil)
+    expectFailure(.discovery(.allDisplays, code: CGError.failure.rawValue)) {
+        _ = try resolve(failedList, configure)!.allDisplayIDs()
+    }
+    expectFailure(.discovery(.allDisplays)) {
+        _ = try resolve(fullList, configure)!.allDisplayIDs()
+    }
     let api = resolve(list, configure)!
-    precondition(api.allDisplayIDs() == [1, 2])
-    precondition(!api.configure(1, false, begin: { _ in .failure },
-                                cancel: { _ in fatalError() }, complete: { _, _ in fatalError() }))
+    precondition(try! api.allDisplayIDs() == [1, 2])
+    for result in [CGError.failure, .success] {
+        // Even a successful begin with no handle cannot be cancelled or completed.
+        expectFailure(.configuration(.begin, code: result == .success ? nil : result.rawValue)) {
+            try api.configure(1, false, begin: { _ in result },
+                              cancel: { _ in fatalError() }, complete: { _, _ in fatalError() })
+        }
+    }
 
     // Store the staged change in a fake configuration. No real monitor is switched.
-    func transaction(_ id: UInt32, _ enabled: Bool, completion: CGError = .success) -> Bool {
-        var request: Request?
+    func transaction(_ enabled: Bool, configure: CGError = .success, completion: CGError = .success) throws {
+        var staged = Transaction(result: configure)
         var cancellations = 0
         var completions = 0
-        let result = withUnsafeMutablePointer(to: &request) { pointer in
+        defer {
+            precondition(staged.request == Request(id: 1, enabled: enabled))
+            precondition(cancellations == (configure == .success ? 0 : 1))
+            precondition(completions == (configure == .success ? 1 : 0))
+        }
+        try withUnsafeMutablePointer(to: &staged) { pointer in
             let config = OpaquePointer(pointer)
-            return api.configure(id, enabled, begin: {
+            try api.configure(1, enabled, begin: {
                 $0.pointee = config
                 return .success
             }, cancel: {
@@ -204,14 +352,15 @@ private func testPrivateDisplayAPI() {
                 return completion
             })
         }
-        precondition(request == Request(id: id, enabled: enabled))
-        precondition(cancellations == (id == 1 ? 0 : 1) && completions == (id == 1 ? 1 : 0))
-        return result
     }
-    precondition(transaction(1, false))
-    precondition(transaction(1, true))
-    precondition(!transaction(2, false))
-    precondition(!transaction(1, false, completion: .failure))
+    expectFailure(.configuration(.configure, code: CGError.illegalArgument.rawValue)) {
+        try transaction(false, configure: .illegalArgument)
+    }
+    expectFailure(.configuration(.complete, code: CGError.failure.rawValue)) {
+        try transaction(false, completion: .failure)
+    }
+    try! transaction(false)
+    try! transaction(true)
     print("Private enumeration, session disconnect/reconnect, cancellation and completion failures passed")
 }
 
@@ -302,7 +451,9 @@ private func testLaunchAtLogin() {
 @MainActor
 private func testNativeMenu() {
     let fake = FakeDisplays()
-    let delegate = DisplayMenu(manager: fake.manager, loginService: FakeLoginService())
+    var alerts: [NSAlert] = []
+    let delegate = DisplayMenu(manager: fake.manager, loginService: FakeLoginService(),
+                               presentDisplayAlert: { alerts.append($0) })
     let menu = NSMenu()
     let longName = "Çalışma Odası – Geniş Renk Gamlı Ultra Yüksek Çözünürlüklü Ekran"
     let active = display(1, name: longName)
@@ -342,7 +493,8 @@ private func testNativeMenu() {
     delegate.menuNeedsUpdate(menu)
     menu.update()
     delegate.menuWillOpen(menu)
-    precondition(menu.items.first?.title == DisplayChangeError.configuration.localizedDescription)
+    precondition(menu.items.first?.title == fake.configurationFailure.localizedDescription)
+    precondition(alerts.count == 1 && alerts[0].messageText.contains(off.name))
     precondition(menu.displayItems.allSatisfy { $0.isEnabled && $0.state == .on })
     let restored = menu.displayItems.first { $0.display.id == off.id }!
     precondition(restored.accessibilityLabel() != available.accessibilityLabel())
@@ -363,7 +515,7 @@ private func testNativeMenu() {
 @MainActor
 private func testIdenticalDisplays() async {
     let fake = FakeDisplays()
-    let delegate = DisplayMenu(manager: fake.manager, loginService: FakeLoginService())
+    let delegate = DisplayMenu(manager: fake.manager, loginService: FakeLoginService(), presentDisplayAlert: { _ in })
     let menu = NSMenu()
 
     func rows(_ state: DisplaySnapshot) -> [NSMenuItem] {
@@ -442,7 +594,7 @@ private func testMenuRefresh() async {
     let menu = NSMenu()
     delegate.menuNeedsUpdate(menu)
     delegate.menuWillOpen(menu)
-    precondition(menu.items.first?.title == DisplayChangeError.unavailable.localizedDescription)
+    precondition(menu.items.first?.title == DisplayChangeError.discoveryMessage)
     precondition(pending.count == 1)
     pending.removeFirst().perform()
     precondition(pending.isEmpty && fake.reads == 2)

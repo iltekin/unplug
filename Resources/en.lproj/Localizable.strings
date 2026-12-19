@@ -11,7 +11,6 @@
 "Check Unplug in Login Items in System Settings." = "Check Unplug in Login Items in System Settings.";
 "Open Login Items" = "Open Login Items";
 "Cancel" = "Cancel";
-"The last active display can't be turned off" = "The last active display can't be turned off";
 "About" = "About";
 "Turn displays on and off from the menu bar." = "Turn displays on and off from the menu bar.";
 "No external displays" = "No external displays";
@@ -19,6 +18,14 @@
 "Can't verify displays. Reopen the menu." = "Can't verify displays. Reopen the menu.";
 "Displays changed. Reopen the menu." = "Displays changed. Reopen the menu.";
 "Wake the displays to make changes." = "Wake the displays to make changes.";
-"This display mirrors another display." = "This display mirrors another display.";
-"The built-in display can't be turned off" = "The built-in display can't be turned off";
-"Couldn't switch the display. Try again." = "Couldn't switch the display. Try again.";
+"Couldn't switch %@" = "Couldn't switch %@";
+"Couldn't confirm the change to %@" = "Couldn't confirm the change to %@";
+"Display unavailable. Check the connection and reopen the menu." = "Display unavailable. Check the connection and reopen the menu.";
+"Turn off mirroring in System Settings to switch this display." = "Turn off mirroring in System Settings to switch this display.";
+"The built-in display stays on. Choose an external display." = "The built-in display stays on. Choose an external display.";
+"This is the last active display. Turn on another display first." = "This is the last active display. Turn on another display first.";
+"macOS couldn't apply the change. Reopen the menu and try again." = "macOS couldn't apply the change. Reopen the menu and try again.";
+"Change unconfirmed. Check Displays in System Settings." = "Change unconfirmed. Check Displays in System Settings.";
+"Reopen the menu to check the display before trying again." = "Reopen the menu to check the display before trying again.";
+"Check the display in System Settings before trying again." = "Check the display in System Settings before trying again.";
+"OK" = "OK";

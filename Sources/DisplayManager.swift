@@ -2,13 +2,13 @@ import OSLog
 
 @MainActor
 final class DisplayManager {
-    private let readSnapshot: @MainActor () -> DisplaySnapshot?
-    private let configure: @MainActor (DisplayID, Bool) -> Bool
+    private let readSnapshot: @MainActor () throws(DisplayChangeError) -> DisplaySnapshot
+    private let configure: @MainActor (DisplayID, Bool) throws(DisplayChangeError) -> Void
     private let waitForRefresh: @MainActor () async -> Void
     private let log: Logger
 
-    init(readSnapshot: @escaping @MainActor () -> DisplaySnapshot?,
-         configure: @escaping @MainActor (DisplayID, Bool) -> Bool,
+    init(readSnapshot: @escaping @MainActor () throws(DisplayChangeError) -> DisplaySnapshot,
+         configure: @escaping @MainActor (DisplayID, Bool) throws(DisplayChangeError) -> Void,
          waitForRefresh: @escaping @MainActor () async -> Void = { try? await Task.sleep(for: .seconds(1)) },
          log: Logger = Logger(subsystem: "com.iltekin.Unplug", category: "safety")) {
         self.readSnapshot = readSnapshot
@@ -17,30 +17,52 @@ final class DisplayManager {
         self.log = log
     }
 
-    func snapshot() -> DisplaySnapshot? { readSnapshot() }
+    func snapshot() throws(DisplayChangeError) -> DisplaySnapshot {
+        do {
+            return try readSnapshot()
+        } catch {
+            log.error("\(error.diagnostic, privacy: .public)")
+            throw error
+        }
+    }
 
-    func setEnabled(_ display: Display, _ enabled: Bool) throws {
-        guard let state = readSnapshot() else { throw DisplayChangeError.unavailable }
-        guard let current = state.displays.first(where: { $0.isSameDevice(as: display) }),
-              current.isOn == display.isOn, current.isOn != enabled else { throw DisplayChangeError.changed }
+    private func apply(_ id: DisplayID, _ enabled: Bool) throws(DisplayChangeError) {
+        do {
+            try configure(id, enabled)
+        } catch {
+            log.error("Display \(id), enable=\(enabled): \(error.diagnostic, privacy: .public)")
+            throw error
+        }
+    }
+
+    func setEnabled(_ display: Display, _ enabled: Bool) throws(DisplayChangeError) {
+        let state = try snapshot()
+        guard let current = state.displays.first(where: { $0.isSameDevice(as: display) }) else {
+            throw .unavailable
+        }
+        guard current.isOn == display.isOn, current.isOn != enabled else { throw .changed }
         if let refusal = state.changeRefusal(for: current) { throw refusal }
-        guard configure(current.id, enabled) else { throw DisplayChangeError.configuration }
+        try apply(current.id, enabled)
     }
 
     private var recovering = false
     private var recoveryAttempts: [DisplayID: (display: Display, count: Int)] = [:]
 
     private func enableForRecovery(_ id: DisplayID) -> Bool {
-        let accepted = configure(id, true)
-        log.notice("Enable display \(id): \(accepted ? "accepted" : "failed", privacy: .public)")
-        return accepted
+        do {
+            try apply(id, true)
+            log.notice("Enable display \(id): accepted")
+            return true
+        } catch {
+            return false
+        }
     }
 
     // Başarısız sorgu boş ekran listesi değildir. Bir kez yeniden oku.
     private func recoverySnapshot() async -> DisplaySnapshot? {
-        if let state = readSnapshot() { return state }
+        if let state = try? snapshot() { return state }
         await waitForRefresh()
-        return readSnapshot()
+        return try? snapshot()
     }
 
     /// Doğrulamada kullanılan son durumu menüyle paylaş.

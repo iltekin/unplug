@@ -11,7 +11,6 @@
 "Check Unplug in Login Items in System Settings." = "Sistem Ayarları’ndaki Oturum Açma Öğeleri bölümünde Unplug’ı kontrol edin.";
 "Open Login Items" = "Oturum Açma Öğelerini Aç";
 "Cancel" = "İptal";
-"The last active display can't be turned off" = "Son açık ekran kapatılamaz";
 "About" = "Hakkında";
 "Turn displays on and off from the menu bar." = "Monitörleri menü çubuğundan açıp kapatın.";
 "No external displays" = "Harici monitör yok";
@@ -19,6 +18,14 @@
 "Can't verify displays. Reopen the menu." = "Ekranlar doğrulanamadı. Menüyü yeniden açın.";
 "Displays changed. Reopen the menu." = "Ekranlar değişti. Menüyü yeniden açın.";
 "Wake the displays to make changes." = "Değişiklik yapmak için ekranları uyandırın.";
-"This display mirrors another display." = "Bu ekran başka bir ekranı yansıtıyor.";
-"The built-in display can't be turned off" = "Dahili ekran kapatılamaz";
-"Couldn't switch the display. Try again." = "Ekran durumu değiştirilemedi. Tekrar deneyin.";
+"Couldn't switch %@" = "%@ ekranının durumu değiştirilemedi";
+"Couldn't confirm the change to %@" = "%@ için değişiklik doğrulanamadı";
+"Display unavailable. Check the connection and reopen the menu." = "Ekrana ulaşılamıyor. Bağlantıyı kontrol edip menüyü yeniden açın.";
+"Turn off mirroring in System Settings to switch this display." = "Bu ekranı açıp kapatmak için Sistem Ayarları’nda yansıtmayı kapatın.";
+"The built-in display stays on. Choose an external display." = "Dahili ekran açık kalır. Harici bir ekran seçin.";
+"This is the last active display. Turn on another display first." = "Bu, açık olan son ekran. Önce başka bir ekranı açın.";
+"macOS couldn't apply the change. Reopen the menu and try again." = "macOS değişikliği uygulayamadı. Menüyü yeniden açıp tekrar deneyin.";
+"Change unconfirmed. Check Displays in System Settings." = "Değişiklik doğrulanamadı. Sistem Ayarları’nda Ekranlar bölümünü kontrol edin.";
+"Reopen the menu to check the display before trying again." = "Tekrar denemeden önce menüyü yeniden açıp ekranın durumunu kontrol edin.";
+"Check the display in System Settings before trying again." = "Tekrar denemeden önce Sistem Ayarları’nda ekranın durumunu kontrol edin.";
+"OK" = "Tamam";
