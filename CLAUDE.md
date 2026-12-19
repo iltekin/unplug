@@ -1,6 +1,6 @@
 # Unplug
 
-macOS menu bar app in `Sources/main.swift`. The `PrivateDisplayAPI` adapter resolves `CGSGetDisplayList` and `CGSConfigureDisplayEnabled` at runtime. Both are required for display controls and recovery. Built with `./build.sh`, no Xcode project.
+macOS menu bar app in `Sources/`. The `PrivateDisplayAPI` adapter in `SystemDisplays.swift` resolves `CGSGetDisplayList` and `CGSConfigureDisplayEnabled` at runtime. Both are required for display controls and recovery. Built with `./build.sh`, no Xcode project. Run `./test.sh --core` for display decisions without AppKit or `./test.sh` for the full suite.
 
 ## Releasing
 

@@ -82,7 +82,7 @@ Because it relies on private APIs, Unplug can't be distributed through the Mac A
 
 ## Build from source
 
-Only the Xcode Command Line Tools are needed (`xcode-select --install`).
+Use the Xcode Command Line Tools with Swift 6 (`xcode-select --install`).
 
 ```bash
 git clone https://github.com/iltekin/unplug.git
@@ -91,7 +91,11 @@ cd unplug
 open build/Unplug.app
 ```
 
-The build checks both architectures for direct imports of the private functions. Run `./test.sh` to test the English and Turkish menus, including each missing function and both missing together. The tests simulate display changes and login items, leaving your monitors and login preferences unchanged.
+The build checks both architectures for direct imports of the private functions.
+
+Run `./test.sh --core` to test display safety, recovery and callback handling with simulated snapshots. These tests run without AppKit, hardware queries or user preferences.
+
+Run `./test.sh` for the full suite. It also checks both architectures in Swift 6 mode with warnings treated as errors and tests the English and Turkish menus, including missing private functions. The tests leave your monitors and login preferences unchanged.
 
 The app icon is generated from code. To regenerate it after a change:
 

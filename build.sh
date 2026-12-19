@@ -11,7 +11,7 @@ cp -R Resources/*.lproj Resources/AppIcon.icns "$APP/Contents/Resources/"
 
 # Hem Apple Silicon hem Intel Mac'lerde çalışsın diye universal binary.
 for arch in arm64 x86_64; do
-    swiftc -O -target $arch-apple-macos13 -o "build/Unplug-$arch" Sources/main.swift
+    swiftc -swift-version 6 -O -target $arch-apple-macos13 -o "build/Unplug-$arch" Sources/*.swift
 done
 lipo -create build/Unplug-arm64 build/Unplug-x86_64 -output "$APP/Contents/MacOS/Unplug"
 rm build/Unplug-arm64 build/Unplug-x86_64
