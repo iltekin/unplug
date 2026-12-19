@@ -170,7 +170,8 @@ func runDisplayTests() async {
     print("Allowed disconnects and re-enabling passed")
 
     await testIdenticalDisplays()
-    testMenuRefresh()
+    await testMenuRefresh()
+    await testVerification()
     await testDisplayTransitions()
     await testEnumerationErrors()
     for logging in [true, false] {
@@ -297,7 +298,7 @@ private func testAmbiguousConnections() {
 }
 
 @MainActor
-private func testMenuRefresh() {
+private func testMenuRefresh() async {
     let fake = FakeDisplays()
     var pending: [DispatchWorkItem] = []
     let delegate = AppDelegate(manager: fake.manager, scheduleRefresh: { pending.append($0) })
@@ -318,14 +319,147 @@ private func testMenuRefresh() {
     precondition(sleeping.count == 1 && sleeping[0].toggle.state == .on && !sleeping[0].toggle.isEnabled)
 
     fake.state = snapshot([display(1), display(2)])
+    let reads = fake.reads
     center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
     precondition(pending.count == 1)
     pending.removeFirst().perform()
+    await delegate.verification?.value
+    precondition(fake.reads == reads + 1 && pending.isEmpty)
     let awake = menu.items.compactMap { $0.view as? DisplayRowView }
     precondition(awake.count == 2 && awake.allSatisfy { $0.toggle.isEnabled })
     delegate.menuDidClose(menu)
     fake.expectRecovery([], waits: 0)
     print("Open menu retry and screen wake refresh passed")
+}
+
+@MainActor
+private func testVerification() async {
+    let fake = FakeDisplays()
+    var pending: [DispatchWorkItem] = []
+    let delegate = AppDelegate(manager: fake.manager, scheduleRefresh: { pending.append($0) })
+    let center = NotificationCenter()
+    delegate.observeWake(in: center)
+    delegate.observeScreenChanges(in: center)
+    let a = display(1)
+    let b = display(2)
+    let off = display(1, active: false)
+
+    func advance(line: UInt = #line) async {
+        precondition(pending.filter { !$0.isCancelled }.count == 1, "Expected one check at line \(line)")
+        let batch = pending
+        pending.removeAll()
+        for work in batch { work.perform() }
+        await delegate.verification?.value
+        precondition(delegate.verification == nil)
+    }
+
+    // A burst during launch preserves the one-time built-in panel fix.
+    let panel = display(3, builtin: true, active: false)
+    fake.state = snapshot([a, panel], lidClosed: false)
+    fake.onWait = { [unowned fake] in
+        fake.state = snapshot([a, display(3, builtin: true)], lidClosed: false)
+    }
+    delegate.scheduleLaunchCheck()
+    delegate.scheduleSafetyCheck()
+    await advance()
+    fake.expectRecovery([3], waits: 1)
+    precondition(pending.isEmpty && delegate.fallback == nil)
+
+    // Rapid disconnect/reconnect, with only the final topology worth reading.
+    let start = fake.reads
+    for _ in 0..<20 {
+        fake.state = snapshot([off])
+        delegate.scheduleSafetyCheck()
+        fake.state = snapshot([a, b])
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    }
+    await advance()
+    precondition(fake.reads == start + 1 && pending.isEmpty && delegate.fallback == nil)
+    fake.expectRecovery([3], waits: 1)
+
+    // Wake before the screens settle. Events during activation need one follow-up.
+    fake.state = snapshot([display(2, active: false, online: true, asleep: true), off])
+    center.post(name: NSWorkspace.didWakeNotification, object: nil)
+    center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+    await advance()
+    fake.expectRecovery([3], waits: 1)
+    fake.state = snapshot([off])
+    fake.onWait = { [unowned fake, unowned delegate] in
+        delegate.scheduleSafetyCheck()
+        delegate.scheduleSafetyCheck()
+        fake.state = snapshot([a])
+    }
+    await advance()
+    fake.expectRecovery([3, 1], waits: 2)
+    fake.state = snapshot([display(2, active: false)])
+    fake.onWait = { [unowned fake] in fake.state = snapshot([b]) }
+    await advance()
+    fake.expectRecovery([3, 1, 2], waits: 3)
+    precondition(pending.isEmpty && delegate.fallback == nil)
+
+    // Successful menu toggle with no callback. The first read still shows both on.
+    fake.requests.removeAll()
+    fake.state = snapshot([a, b])
+    let menu = NSMenu()
+    delegate.menuNeedsUpdate(menu)
+    let row = menu.items.compactMap { $0.view as? DisplayRowView }.first!
+    row.toggle.state = .off
+    precondition(row.toggle.sendAction(row.toggle.action, to: row.toggle.target))
+    await advance()
+    fake.state = snapshot([off, b])
+    await advance()
+    precondition(fake.requests == [Request(id: a.id, enabled: false)] && pending.isEmpty)
+
+    // Both notification paths miss a cable pull. CG still reports b as active.
+    let timer = delegate.fallback!
+    precondition(timer.isValid && (55...60).contains(timer.fireDate.timeIntervalSinceNow) && timer.tolerance > 0)
+    fake.state = snapshot([off, b], attached: [off])
+    fake.onWait = { [unowned fake] in fake.state = snapshot([a]) }
+    precondition(pending.isEmpty && fake.requests.count == 1)
+    timer.fire()
+    await advance()
+    precondition(fake.requests.last == Request(id: a.id, enabled: true))
+    precondition(!timer.isValid && delegate.fallback == nil && pending.isEmpty)
+
+    // A persistent outage exhausts both the device and verification budgets.
+    fake.requests.removeAll()
+    fake.onWait = nil
+    fake.state = snapshot([off])
+    delegate.scheduleSafetyCheck()
+    for _ in 0..<3 { await advance() }
+    precondition(fake.requests.count == 2 && pending.isEmpty)
+    let beforeFallback = fake.reads
+    delegate.fallback!.fire()
+    await advance()
+    precondition(fake.reads == beforeFallback + 1 && fake.requests.count == 2 && pending.isEmpty)
+    let fallback = delegate.fallback!
+    fake.state = snapshot([a])
+    center.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    precondition(!fallback.isValid)
+    await advance()
+    precondition(delegate.fallback == nil && pending.isEmpty)
+
+    // The last hot-plug event leaves no usable output. The first enumeration fails.
+    fake.requests.removeAll()
+    fake.state = nil
+    fake.onWait = { [unowned fake] in
+        fake.state = fake.requests.isEmpty ? snapshot([off, b], attached: [off]) : snapshot([a])
+    }
+    for _ in 0..<10 { delegate.scheduleSafetyCheck() }
+    await advance()
+    precondition(fake.requests == [Request(id: a.id, enabled: true)])
+    precondition(delegate.fallback == nil && pending.isEmpty)
+
+    // Persistently failed reads must also return to idle between slow checks.
+    fake.onWait = nil
+    fake.state = nil
+    let beforeFailure = fake.reads
+    delegate.scheduleSafetyCheck()
+    for _ in 0..<3 { await advance() }
+    precondition(fake.reads == beforeFailure + 6 && fake.requests.count == 1)
+    precondition(pending.isEmpty && delegate.fallback?.isValid == true)
+    delegate.fallback?.invalidate()
+    print("Launch, hot-plug bursts, wake, toggle, missed callbacks and retry limits passed")
 }
 
 @MainActor
@@ -463,7 +597,7 @@ private func testRecovery(logging: Bool) async {
     await startup.manager.restoreIfNoActiveDisplay()
     startup.expectRecovery([], waits: 0)
     await startup.manager.restoreIfNoActiveDisplay(atLaunch: true)
-    startup.expectRecovery([1], waits: 0)
+    startup.expectRecovery([1], waits: 1)
 
     let disconnected = backend(outage)
     disconnected.onWait = { [unowned disconnected] in

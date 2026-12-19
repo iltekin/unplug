@@ -169,6 +169,21 @@ struct DisplaySnapshot {
         !display.isOn && !activeIDs.contains(display.id) && isAttached(display)
     }
 
+    var hasRestorableDisplay: Bool {
+        displays.contains(where: canRestore)
+    }
+
+    // CoreGraphics ve IOKit bir değişikliği farklı zamanlarda görebilir.
+    func needsRetry(after toggle: Display?) -> Bool {
+        !hasUsableDisplay || displays.contains { display in
+            if let toggle, display.isSameDevice(as: toggle), display.isOn == toggle.isOn { return true }
+            if display.builtin && lidClosed == true { return false }
+            return display.active != activeIDs.contains(display.id)
+                || (display.active && !isAttached(display))
+                || (display.online && !display.active && display.mirrorSource == nil)
+        }
+    }
+
     func changeRefusal(for target: Display) -> DisplayChangeError? {
         if isSleeping { return .asleep }
         if target.mirrorSource != nil { return .mirrored }
@@ -325,24 +340,26 @@ final class DisplayManager {
         return readSnapshot()
     }
 
-    /// Zamanlayıcı ve ekran değişikliği bildirimleri aynı kurtarmayı tekrar başlatmasın.
+    /// Doğrulamada kullanılan son durumu menüyle paylaş.
     @MainActor
-    func restoreIfNoActiveDisplay(atLaunch: Bool = false) async {
-        guard !recovering else { return }
+    @discardableResult
+    func restoreIfNoActiveDisplay(atLaunch: Bool = false) async -> DisplaySnapshot? {
+        guard !recovering else { return nil }
         recovering = true
         defer { recovering = false }
 
-        guard var state = await recoverySnapshot() else { return }
+        guard var state = await recoverySnapshot() else { return nil }
         if state.hasUsableDisplay {
             recoveryAttempts.removeAll()
             // Eski bir sürümde kapatılmış dahili ekranı açılışta geri aç.
             if atLaunch, !state.shouldDeferRecovery,
                let panel = state.displays.first(where: { $0.builtin && state.canRestore($0) }) {
-                _ = enableForRecovery(panel.id)
+                if enableForRecovery(panel.id) { await waitForRefresh() }
+                return await recoverySnapshot()
             }
-            return
+            return state
         }
-        guard !state.shouldDeferRecovery else { return }
+        guard !state.shouldDeferRecovery else { return state }
 
         // Yalnızca güncel listede doğrulanan ekranları dene. Kaydedilmiş kimlik eski olabilir.
         // Ekran geri gelene veya bağlantı değişene kadar her adaya en fazla iki şans ver.
@@ -361,15 +378,16 @@ final class DisplayManager {
 
             // Başarılı yapılandırma henüz görüntü geldiği anlamına gelmez.
             if enableForRecovery(id) { await waitForRefresh() }
-            guard let current = await recoverySnapshot() else { return }
+            guard let current = await recoverySnapshot() else { return nil }
             if current.hasUsableDisplay {
                 recoveryAttempts.removeAll()
                 log.notice("Usable display confirmed after trying \(id)")
-                return
+                return current
             }
-            guard !current.shouldDeferRecovery else { return }
+            guard !current.shouldDeferRecovery else { return current }
             state = current
         }
+        return state
     }
 
     private static func isLidClosed() -> Bool? {
@@ -474,12 +492,12 @@ final class DisplayRowView: NSView {
     @objc private func switchChanged() { onChange?(self) }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let manager: DisplayManager
     private let scheduleRefresh: (DispatchWorkItem) -> Void
     private weak var openMenu: NSMenu?
     private var statusItem: NSStatusItem!
-    private var appNapBlocker: NSObjectProtocol?
 
     init(manager: DisplayManager = DisplayManager(),
          scheduleRefresh: @escaping (DispatchWorkItem) -> Void = {
@@ -500,18 +518,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Fiş çekme/takma gibi her ekran değişikliğinde ekransız kalıp kalmadığımızı kontrol et.
         CGDisplayRegisterReconfigurationCallback({ _, flags, userInfo in
             guard !flags.contains(.beginConfigurationFlag), let userInfo else { return }
-            Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue().scheduleSafetyCheck()
+            let delegate = Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue()
+            DispatchQueue.main.async { delegate.scheduleSafetyCheck() }
         }, Unmanaged.passUnretained(self).toOpaque())
         observeWake(in: NSWorkspace.shared.notificationCenter)
-        // Değişiklik bildirimi kaçarsa kullanıcı ekransız kalmasın diye ayrıca düzenli kontrol.
-        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.manager.restoreIfNoActiveDisplay() }
-        }
-        // Penceresiz arka plan uygulaması App Nap'e girip bu kontrolü geciktirmesin.
-        appNapBlocker = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep],
-            reason: "Turns a display back on if none is left")
-        Task { await manager.restoreIfNoActiveDisplay(atLaunch: true) }
+        observeScreenChanges(in: .default)
+        scheduleLaunchCheck()
 
         // Bilgisayar her açıldığında Unplug da açılsın.
         if SMAppService.mainApp.status != .enabled {
@@ -535,6 +547,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var safetyCheck: DispatchWorkItem?
+    private(set) var verification: Task<Void, Never>?
+    private(set) var fallback: Timer?
+    private var launchPending = false
+    private var toggled: Display?
+    private var checkAgain = false
+
+    func scheduleLaunchCheck() {
+        launchPending = true
+        scheduleSafetyCheck()
+    }
+
+    func observeScreenChanges(in center: NotificationCenter) {
+        center.addObserver(self, selector: #selector(scheduleSafetyCheck),
+                           name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    }
 
     func observeWake(in center: NotificationCenter) {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
@@ -544,25 +571,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Değişiklikler art arda geldiği için sistem durulunca tek sefer kontrol eder.
     @objc func scheduleSafetyCheck() {
+        fallback?.invalidate()
+        fallback = nil
+        if verification != nil {
+            checkAgain = true
+            return
+        }
+        enqueueCheck(retries: 2)
+    }
+
+    private func enqueueCheck(retries: Int) {
         safetyCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            if let menu = self?.openMenu { self?.populateMenu(menu) }
-            Task { @MainActor in await self?.manager.restoreIfNoActiveDisplay() }
+            guard let self else { return }
+            safetyCheck = nil
+            verification = Task { await self.verifyDisplays(retries: retries) }
         }
         safetyCheck = work
         scheduleRefresh(work)
+    }
+
+    private func verifyDisplays(retries: Int) async {
+        let process = ProcessInfo.processInfo
+        let activity = process.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                             reason: "Verify display availability")
+        defer {
+            process.endActivity(activity)
+            verification = nil
+        }
+        let state = await manager.restoreIfNoActiveDisplay(atLaunch: launchPending)
+        if state != nil || retries == 0 { launchPending = false }
+        if let menu = openMenu { populateMenu(menu, state: state, retry: false) }
+
+        // Kurtarma sürerken gelen bildirimleri kaybetme.
+        if checkAgain {
+            checkAgain = false
+            enqueueCheck(retries: 2)
+            return
+        }
+        let unsettled = state?.needsRetry(after: toggled) ?? true
+        if retries > 0 && unsettled {
+            enqueueCheck(retries: retries - 1)
+            return
+        }
+        toggled = nil
+        // Etkin görünen ekranın kablosu sessizce çekilirse kapalı ekranı kurtar.
+        if unsettled || state?.hasRestorableDisplay == true {
+            fallback = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.fallback = nil
+                    self?.enqueueCheck(retries: 0)
+                }
+            }
+            fallback?.tolerance = 10
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) { openMenu = menu }
     func menuDidClose(_ menu: NSMenu) { openMenu = nil }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        populateMenu(menu)
+        populateMenu(menu, state: manager.snapshot())
     }
 
-    private func populateMenu(_ menu: NSMenu, error: Error? = nil, retry: Bool = true) {
+    private func populateMenu(_ menu: NSMenu, state: DisplaySnapshot?, error: Error? = nil, retry: Bool = true) {
         menu.removeAllItems()
-        let state = manager.snapshot()
         let title = error?.localizedDescription ?? (state == nil ? DisplayChangeError.unavailable.localizedDescription
             : NSLocalizedString("Displays", comment: "Menu header"))
         let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
@@ -570,8 +643,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(header)
         if state == nil && retry {
             scheduleRefresh(DispatchWorkItem { [weak self, weak menu, weak header] in
-                guard let menu, let header, menu.items.first === header else { return }
-                self?.populateMenu(menu, retry: false)
+                guard let self, let menu, let header, menu.items.first === header else { return }
+                populateMenu(menu, state: manager.snapshot(), retry: false)
             })
         }
 
@@ -610,10 +683,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func switchChanged(_ row: DisplayRowView, in menu: NSMenu) {
         do {
             try manager.setEnabled(row.display, row.toggle.state == .on)
+            toggled = row.display
+            scheduleSafetyCheck()
             menu.cancelTracking()
         } catch {
             row.toggle.state = row.display.isOn ? .on : .off
-            populateMenu(menu, error: error)
+            populateMenu(menu, state: manager.snapshot(), error: error)
         }
     }
 }
@@ -622,7 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 await runDisplayTests()
 #else
 let app = NSApplication.shared
-let delegate = AppDelegate()
+let delegate = MainActor.assumeIsolated { AppDelegate() }
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()

@@ -68,6 +68,10 @@ To stop Unplug from launching at login, remove it in **System Settings → Gener
 
 Unplug uses the private CoreGraphics function `CGSConfigureDisplayEnabled`, the same mechanism other display utilities use to disconnect a display in software. Changes are applied for the current session only, so a restart always brings every display back.
 
+Unplug checks for a usable screen at launch, after a switch changes, when displays change and on wake. It groups notifications that arrive within a second of each other and retries up to twice if the result is unclear. Once the configuration settles with all connected displays on, hardware checks stop.
+
+If a connected display is off or Unplug still can't verify the configuration, it checks again after about a minute. This covers a missed notification when you unplug the last active screen and macOS still lists it as active. A new display or wake event cancels the wait.
+
 Because it relies on a private API, Unplug can't be distributed through the Mac App Store. It's signed with a Developer ID and notarized by Apple instead.
 
 ## Build from source
