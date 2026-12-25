@@ -7,7 +7,7 @@ cask "unplug" do
   desc "Menu bar app to turn external displays off and on"
   homepage "https://iltekin.github.io/unplug/"
 
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
 
   app "Unplug.app"
 
